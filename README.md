@@ -18,6 +18,40 @@ The controller does not allow you to install more shards than there are in the c
 The update cycle is a terminationPeriod * 3 to create a new object, update the old one and register a new object from dns systems (in our case, consul).
 A separate deletionTerminationPeriod is used specifically when a sharded object is deleted, allowing for a different finalizer termination period than the default used during resharding.
 
+### HTTPProxy domain handoff
+
+When two ShardedHTTPProxies request the same domain on the same ingress class,
+the existing root continues serving traffic. The replacement backend and
+final-name HTTPProxy are created in advance, but the replacement root has no
+`spec.virtualhost` until the domain is free. Its `pending-vhost` annotation records
+the requested domain, and service discovery registration is suppressed while it
+waits. Other domains can become active independently.
+
+The deployment must delete the old ShardedHTTPProxy to release its domains;
+waiting for the replacement root to become valid before deleting the old release
+would deadlock the rollout. The normal deletion grace period is preserved.
+Roots are deleted before their included backends, and an external finalizer on a
+root continues to block domain reuse until the root actually disappears.
+
+Deletion and update events wake waiting replacements. The controller checks the
+live Kubernetes API before adding `virtualhost`, without scheduling another shard
+cooldown; a one-second retry covers missed events. The root keeps its final name
+throughout the handoff. Simultaneous waiters are ordered by parent creation time,
+then UID. Waiting state survives operator restarts.
+
+HTTPProxy reconciliation runs serially, and `--sharded-httpproxy` always enables
+manager leader election (including the usual Lease RBAC and namespace requirements).
+Domain checks span namespaces, ignore FQDN case, and honor Contour's ingress-class
+annotations. This assumes each configured class is served independently; if one
+Contour serves multiple class names, those aliases must be accounted for before
+using them as separate shards. Independent writers of HTTPProxies do not participate
+in the operator's publication serialization.
+
+The handoff avoids publishing duplicate vhosts, but deletion and activation are
+separate API operations. It minimizes the gap rather than guaranteeing zero
+downtime; Contour/Envoy configuration propagation and service discovery also
+contribute to the observed switching time.
+
 Since the nginx config update operation inside the ingress controller can be resource-intensive (a complete re-creation of the configuration is required at the moment), a speed limit has been introduced for updating objects in the cluster
 
 ## Getting Started

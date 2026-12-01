@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/time/rate"
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -14,6 +15,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	contourv1 "github.com/projectcontour/contour/apis/projectcontour/v1"
@@ -33,6 +35,7 @@ func (r *ShardedHTTPProxyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 	r.ShardedReconciler = ShardedReconciler{
 		Client:                                   r.Client,
+		APIReader:                                r.APIReader,
 		Scheme:                                   r.Scheme,
 		MaxShards:                                r.MaxShards,
 		TerminationPeriod:                        r.TerminationPeriod,
@@ -107,7 +110,11 @@ func (r *ShardedHTTPProxyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, nil
 	}
 
-	if !r.keyWaited(r.objKey) {
+	pending, err := r.hasPendingHTTPProxies()
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if !r.keyWaited(r.objKey) && !pending {
 		return r.applyRateLimit(r.objKey, logger)
 	}
 
@@ -115,11 +122,17 @@ func (r *ShardedHTTPProxyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	httpProxies, err := r.NewHTTPProxiesFromShardedHTTPProxy()
 	if err != nil {
 		logger.Error(err, "children object can't be generated")
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, err
 	}
 
 	r.updateMetrics()
-	return r.applyObjectsToCluster(httpProxies)
+	result, err := r.applyObjectsToCluster(httpProxies)
+	// Events normally wake the replacement immediately. Retry as well, so a
+	// missed event or a failed event-handler LIST cannot strand a waiting host.
+	if pending && (result.RequeueAfter == 0 || result.RequeueAfter > time.Second) {
+		result.RequeueAfter = time.Second
+	}
+	return result, err
 }
 
 // splitIndexedName splits "app-0-12" into ("app-0", 12). Only the canonical
@@ -166,6 +179,7 @@ func newVhostIndexAllocator() *vhostIndexAllocator {
 // virtualHost, and handing their index to a live host would rewrite an object
 // that is on its way out.
 func (a *vhostIndexAllocator) reserve(idx int, fqdn string) {
+	fqdn = strings.ToLower(fqdn)
 	a.used[idx] = struct{}{}
 	if fqdn == "" {
 		return
@@ -185,6 +199,7 @@ func (a *vhostIndexAllocator) reserve(idx int, fqdn string) {
 // object in place instead of creating a second one for an fqdn its dying twin
 // still holds.
 func (a *vhostIndexAllocator) indexFor(fqdn string) int {
+	fqdn = strings.ToLower(fqdn)
 	if idx, ok := a.byFqdn[fqdn]; ok {
 		return idx
 	}
@@ -212,6 +227,8 @@ func vhostAllocators(children []contourv1.HTTPProxy) map[string]*vhostIndexAlloc
 		var fqdn string
 		if vh := children[i].Spec.VirtualHost; vh != nil {
 			fqdn = vh.Fqdn
+		} else {
+			fqdn = children[i].Annotations[PendingVhostAnnotation]
 		}
 		allocatorFor(allocators, prefix).reserve(idx, fqdn)
 	}
@@ -242,7 +259,7 @@ func (r *ShardedHTTPProxyReconciler) listOwnedHTTPProxies() ([]contourv1.HTTPPro
 	owned := make([]contourv1.HTTPProxy, 0, len(list.Items))
 	for _, item := range list.Items {
 		for _, owner := range item.GetOwnerReferences() {
-			if owner.Name == r.ShardedObject.GetName() && owner.Kind == r.ShardedObject.GetKind() {
+			if owner.Name == r.ShardedObject.GetName() && owner.Kind == r.ShardedObject.GetKind() && owner.UID == r.ShardedObject.GetUID() {
 				owned = append(owned, item)
 				break
 			}
@@ -291,6 +308,7 @@ func (r *ShardedHTTPProxyReconciler) NewHTTPProxiesFromShardedHTTPProxy() ([]New
 				tempShardedHTTPProxy := shardedHTTPProxy.DeepCopy()
 				tempShardedHTTPProxy.SetName(tempName)
 				tempShardedHTTPProxy.Spec.Template.Labels[*r.AdditionalServiceDiscoveryClassLabel] = conflict
+				tempShardedHTTPProxy.Spec.Template.Annotations["old-shard"] = conflict
 				tempHTTPProxy := r.createHTTPProxy(tempShardedHTTPProxy, tempName, conflict, nil)
 				tempHTTPProxy.ObjectMeta.Labels[*r.RootHTTPProxyLabel] = "true"
 				httpProxies = append(httpProxies, NewChildObj{
@@ -316,7 +334,6 @@ func (r *ShardedHTTPProxyReconciler) NewHTTPProxiesFromShardedHTTPProxy() ([]New
 						})
 					}
 				}
-				tempShardedHTTPProxy.Spec.Template.Annotations["old-shard"] = conflict
 				ingressClass = conflict
 			}
 		} else {
@@ -381,7 +398,7 @@ func (r *ShardedHTTPProxyReconciler) createHTTPProxy(shardedHTTPProxy *controlle
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        name,
 			Namespace:   shardedHTTPProxy.Namespace,
-			Annotations: shardedHTTPProxy.Spec.Template.Annotations,
+			Annotations: copyLabels(shardedHTTPProxy.Spec.Template.Annotations),
 			Labels:      copyLabels(shardedHTTPProxy.Spec.Template.Labels),
 		},
 		Spec: contourv1.HTTPProxySpec{
@@ -391,6 +408,7 @@ func (r *ShardedHTTPProxyReconciler) createHTTPProxy(shardedHTTPProxy *controlle
 			IngressClassName: ingressClass,
 		},
 	}
+	delete(httpProxy.Annotations, PendingVhostAnnotation)
 
 	if virtualHost != nil {
 		httpProxy.Spec.Includes = []contourv1.Include{
@@ -414,10 +432,21 @@ func updateHTTPProxyObj(old, new *contourv1.HTTPProxy) *contourv1.HTTPProxy {
 }
 
 func (r *ShardedHTTPProxyReconciler) SetupWithManager(mgr ctrl.Manager, parallel int, qps int, burst int) error {
+	r.APIReader = mgr.GetAPIReader()
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &contourv1.HTTPProxy{}, pendingVhostIndex, pendingVhostIndexValues); err != nil {
+		return err
+	}
+	// Event handlers run concurrently with Reconcile, which replaces the
+	// embedded request state. Capture the client rather than reading that state.
+	watchClient := mgr.GetClient()
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&controllerv1.ShardedHTTPProxy{}).Owns(&contourv1.HTTPProxy{}).
+		Watches(&contourv1.HTTPProxy{}, handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []ctrl.Request {
+			return enqueuePendingHTTPProxies(ctx, watchClient, obj)
+		})).
 		WithOptions(controller.Options{
-			MaxConcurrentReconciles: parallel,
+			// Publication is a read/check/write operation across different owners.
+			MaxConcurrentReconciles: 1,
 			RateLimiter: workqueue.NewTypedMaxOfRateLimiter(
 				workqueue.NewTypedItemExponentialFailureRateLimiter[ctrl.Request](ExponentialBackoffBaseDelay, ExponentialBackoffMaxDelay),
 				&workqueue.TypedBucketRateLimiter[ctrl.Request]{Limiter: rate.NewLimiter(rate.Limit(qps), burst)},

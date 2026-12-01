@@ -54,7 +54,7 @@ func main() {
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false,
 		"Enable leader election for controller manager. "+
-			"Enabling this will ensure there is only one active controller manager.")
+			"Always enabled when --sharded-httpproxy is set.")
 	flag.BoolVar(&runShardedIngress, "sharded-ingress", false, "Run ShardedIngress Reconciler")
 	flag.BoolVar(&runShardedHTTPProxy, "sharded-httpproxy", false, "Run ShardedHTTPProxy Reconciler")
 	configPathFlag := flag.String("config", "config.yml", "path to config file")
@@ -83,8 +83,9 @@ func main() {
 		Scheme:                 scheme,
 		Metrics:                server.Options{BindAddress: metricsAddr},
 		HealthProbeBindAddress: probeAddr,
-		LeaderElection:         enableLeaderElection,
-		LeaderElectionID:       "ingress-sharding-controller.k8s.tochka.com",
+		// Vhost publication is serialized across owners and manager replicas.
+		LeaderElection:   enableLeaderElection || runShardedHTTPProxy,
+		LeaderElectionID: "ingress-sharding-controller.k8s.tochka.com",
 		// LeaderElectionReleaseOnCancel defines if the leader should step down voluntarily
 		// when the Manager ends. This requires the binary to immediately end when the
 		// Manager is stopped, otherwise, this setting is unsafe. Setting this significantly

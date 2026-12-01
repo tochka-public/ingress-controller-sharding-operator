@@ -80,6 +80,7 @@ func newTestShardedHTTPProxyReconciler(t *testing.T, sharded *controllerv1.Shard
 	r.ShardedReconciler = ShardedReconciler{
 		Client: fake.NewClientBuilder().
 			WithScheme(testScheme).
+			WithIndex(&contourv1.HTTPProxy{}, pendingVhostIndex, pendingVhostIndexValues).
 			WithStatusSubresource(&controllerv1.ShardedHTTPProxy{}).
 			WithObjects(append([]client.Object{sharded}, existing...)...).
 			Build(),
