@@ -20,6 +20,45 @@ A separate deletionTerminationPeriod is used specifically when a sharded object 
 
 Since the nginx config update operation inside the ingress controller can be resource-intensive (a complete re-creation of the configuration is required at the moment), a speed limit has been introduced for updating objects in the cluster
 
+## HTTPProxy domain conflicts
+
+Before writing any children, the operator checks every requested virtual host
+against live HTTPProxies across namespaces, using Contour's effective ingress
+class and case-insensitive domain matching. If any domain conflicts, a new
+ShardedHTTPProxy creates **no children**, including backends and roots for its
+other domains. The existing owner continues serving traffic. A conflicting
+update to an existing parent preserves its current children and `createdObjects`.
+
+```yaml
+status:
+  currentStatus: Error
+  reason: DuplicateVhost
+  message: "Domain example.com on ingress class vpn is occupied by HTTPProxy default/stable-0"
+```
+
+Parents also reserve desired domains before their children exist. An active
+root takes precedence; otherwise, the older parent wins, with UID as the tie
+breaker. A reservation conflict names the ShardedHTTPProxy in the message.
+Deleting parents stop reserving domains, but their roots block replacements
+until they actually disappear, including when another finalizer delays deletion.
+
+HTTPProxy and parent events wake waiting parents; a one-second retry covers missed
+events. Once all requested domains are free, the error fields clear automatically
+and normal children are created without an additional shard cooldown. Remove the
+old parent through the deployment process: the operator does not evict it.
+Roots are deleted before included backends. Zero downtime is not guaranteed,
+since new children are created only after the domain is released.
+
+HTTPProxy reconciliation uses one worker, and `--sharded-httpproxy` automatically
+enables leader election. All replicas must share the same leader election scope;
+install the lease RBAC included in `config/default`. Classes are assumed to map
+to separate Contour instances (empty class and `contour` share the default scope).
+This coordinates this operator's publications; concurrent external HTTPProxy
+writers require their own coordination.
+
+For upgrades, **install the updated ShardedHTTPProxy CRD before the controller**
+to avoid pruning the new status fields. ShardedIngress status is unchanged.
+
 ## Getting Started
 1. edit config.yaml for yourself
 2. make generate && make manifests && make install - for run in local or test env

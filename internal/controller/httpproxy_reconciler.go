@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/time/rate"
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -14,6 +15,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	contourv1 "github.com/projectcontour/contour/apis/projectcontour/v1"
@@ -33,6 +35,7 @@ func (r *ShardedHTTPProxyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 	r.ShardedReconciler = ShardedReconciler{
 		Client:                                   r.Client,
+		APIReader:                                r.APIReader,
 		Scheme:                                   r.Scheme,
 		MaxShards:                                r.MaxShards,
 		TerminationPeriod:                        r.TerminationPeriod,
@@ -104,20 +107,33 @@ func (r *ShardedHTTPProxyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	}
 
 	if err := r.setShardInfo(logger); err != nil {
-		return ctrl.Result{}, nil
-	}
-
-	if !r.keyWaited(r.objKey) {
-		return r.applyRateLimit(r.objKey, logger)
+		return ctrl.Result{}, err
 	}
 
 	// Convert the ShardedHTTPProxy to multiple HTTPProxy objects
 	httpProxies, err := r.NewHTTPProxiesFromShardedHTTPProxy()
 	if err != nil {
 		logger.Error(err, "children object can't be generated")
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, err
 	}
 
+	message, err := r.duplicateVhost(httpProxies)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	recovering := r.Status.Reason == "DuplicateVhost"
+	if message != "" {
+		if err := r.setDuplicateVhostStatus(message); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{RequeueAfter: time.Second}, nil
+	}
+	if err := r.setDuplicateVhostStatus(""); err != nil {
+		return ctrl.Result{}, err
+	}
+	if !r.keyWaited(r.objKey) && !recovering {
+		return r.applyRateLimit(r.objKey, logger)
+	}
 	r.updateMetrics()
 	return r.applyObjectsToCluster(httpProxies)
 }
@@ -242,7 +258,7 @@ func (r *ShardedHTTPProxyReconciler) listOwnedHTTPProxies() ([]contourv1.HTTPPro
 	owned := make([]contourv1.HTTPProxy, 0, len(list.Items))
 	for _, item := range list.Items {
 		for _, owner := range item.GetOwnerReferences() {
-			if owner.Name == r.ShardedObject.GetName() && owner.Kind == r.ShardedObject.GetKind() {
+			if owner.Name == r.ShardedObject.GetName() && owner.Kind == r.ShardedObject.GetKind() && owner.UID == r.ShardedObject.GetUID() {
 				owned = append(owned, item)
 				break
 			}
@@ -414,10 +430,23 @@ func updateHTTPProxyObj(old, new *contourv1.HTTPProxy) *contourv1.HTTPProxy {
 }
 
 func (r *ShardedHTTPProxyReconciler) SetupWithManager(mgr ctrl.Manager, parallel int, qps int, burst int) error {
+	r.APIReader = mgr.GetAPIReader()
+	hostAnnotation := *r.VirtualHostsHTTPProxyAnnotation
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &controllerv1.ShardedHTTPProxy{}, desiredVhostIndex, func(obj client.Object) []string {
+		return desiredHostIndexValues(obj, hostAnnotation)
+	}); err != nil {
+		return err
+	}
+	watchClient := mgr.GetClient()
+	mapper := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []ctrl.Request {
+		return enqueueVhostParents(ctx, watchClient, obj, hostAnnotation)
+	})
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&controllerv1.ShardedHTTPProxy{}).Owns(&contourv1.HTTPProxy{}).
+		Watches(&contourv1.HTTPProxy{}, mapper).
+		Watches(&controllerv1.ShardedHTTPProxy{}, mapper).
 		WithOptions(controller.Options{
-			MaxConcurrentReconciles: parallel,
+			MaxConcurrentReconciles: 1,
 			RateLimiter: workqueue.NewTypedMaxOfRateLimiter(
 				workqueue.NewTypedItemExponentialFailureRateLimiter[ctrl.Request](ExponentialBackoffBaseDelay, ExponentialBackoffMaxDelay),
 				&workqueue.TypedBucketRateLimiter[ctrl.Request]{Limiter: rate.NewLimiter(rate.Limit(qps), burst)},

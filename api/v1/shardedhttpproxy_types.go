@@ -30,17 +30,31 @@ type ShardedStatus struct {
 	CreatedObjects map[string][]map[string]string `json:"createdObjects"`
 }
 
+// ShardedHTTPProxyStatus records generated children and domain conflicts.
+type ShardedHTTPProxyStatus struct {
+	// +kubebuilder:default:={}
+	CreatedObjects map[string][]map[string]string `json:"createdObjects"`
+	// +optional
+	CurrentStatus string `json:"currentStatus,omitempty"`
+	// +optional
+	Reason string `json:"reason,omitempty"`
+	// +optional
+	Message string `json:"message,omitempty"`
+}
+
 //+kubebuilder:object:root=true
 //+kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="Class",type="string",JSONPath=".spec.template.spec.ingressClassName",description="Class of the Ingress resource"
+// +kubebuilder:printcolumn:name="Status",type="string",JSONPath=".status.currentStatus"
+// +kubebuilder:printcolumn:name="Reason",type="string",JSONPath=".status.reason"
 
 // ShardedHTTPProxy is the Schema for the shardedhttpproxies API
 type ShardedHTTPProxy struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 
-	Spec   ShardedHTTPProxySpec `json:"spec,omitempty"`
-	Status ShardedStatus        `json:"status,omitempty"`
+	Spec   ShardedHTTPProxySpec   `json:"spec,omitempty"`
+	Status ShardedHTTPProxyStatus `json:"status,omitempty"`
 }
 
 //+kubebuilder:object:root=true

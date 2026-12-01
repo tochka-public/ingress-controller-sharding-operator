@@ -45,7 +45,7 @@ func newMigratingShardedHTTPProxy() *controllerv1.ShardedHTTPProxy {
 				},
 			},
 		},
-		Status: controllerv1.ShardedStatus{
+		Status: controllerv1.ShardedHTTPProxyStatus{
 			CreatedObjects: map[string][]map[string]string{
 				testOldShardClass: {{"kind": "HTTPProxy", "name": "app-0"}},
 			},
@@ -80,6 +80,7 @@ func newTestShardedHTTPProxyReconciler(t *testing.T, sharded *controllerv1.Shard
 	r.ShardedReconciler = ShardedReconciler{
 		Client: fake.NewClientBuilder().
 			WithScheme(testScheme).
+			WithIndex(&controllerv1.ShardedHTTPProxy{}, desiredVhostIndex, func(obj client.Object) []string { return desiredHostIndexValues(obj, testVHAnnotation) }).
 			WithStatusSubresource(&controllerv1.ShardedHTTPProxy{}).
 			WithObjects(append([]client.Object{sharded}, existing...)...).
 			Build(),
@@ -277,7 +278,7 @@ func newRegularModeShardedHTTPProxy(hosts string, status map[string][]map[string
 				},
 			},
 		},
-		Status: controllerv1.ShardedStatus{CreatedObjects: status},
+		Status: controllerv1.ShardedHTTPProxyStatus{CreatedObjects: status},
 	}
 	if hosts != "" {
 		sharded.Annotations = map[string]string{testVHAnnotation: hosts}

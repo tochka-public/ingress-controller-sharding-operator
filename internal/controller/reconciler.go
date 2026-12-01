@@ -46,6 +46,8 @@ import (
 
 type ShardedReconciler struct {
 	client.Client
+	// APIReader bypasses the informer cache when deciding whether a vhost is free.
+	APIReader                                client.Reader
 	Scheme                                   *runtime.Scheme
 	MaxShards                                map[string]int
 	TerminationPeriod                        *time.Duration
@@ -181,7 +183,7 @@ func (r *ShardedReconciler) getObjectChildren() (unstructured.UnstructuredList, 
 	res := unstructured.UnstructuredList{}
 	for _, childObj := range childObjs.Items {
 		for _, owner := range childObj.GetOwnerReferences() {
-			if owner.Name == r.ShardedObject.GetName() && owner.Kind == r.ShardedObject.GetKind() {
+			if owner.Name == r.ShardedObject.GetName() && owner.Kind == r.ShardedObject.GetKind() && owner.UID == r.ShardedObject.GetUID() {
 				res.Items = append(res.Items, childObj)
 			}
 		}
@@ -257,6 +259,7 @@ func (r *ShardedReconciler) deleteUnlistedObjects(currentList map[string][]map[s
 		}
 	}
 
+	referencedBackend := false
 	for _, obj := range childObjs.Items {
 		keep := false
 		var shardName string
@@ -302,6 +305,10 @@ func (r *ShardedReconciler) deleteUnlistedObjects(currentList map[string][]map[s
 				return ctrl.Result{}, err
 			}
 			if shouldDelete {
+				if httpProxyIsReferenced(&obj, childObjs.Items) {
+					referencedBackend = true
+					continue
+				}
 				if err := r.Client.Delete(r.ctx, &obj); err != nil {
 					logger.Error(err, "unable to delete", "objectKind", obj.GetKind(), "objectName", obj.GetName())
 					return ctrl.Result{}, err
@@ -348,6 +355,9 @@ func (r *ShardedReconciler) deleteUnlistedObjects(currentList map[string][]map[s
 	}
 
 	r.moveKeyBetweenMultipleLists(r.objKey, []map[string]bool{r.WaitingList, r.ErrorList}, []map[string]bool{r.ReadyList})
+	if referencedBackend {
+		return ctrl.Result{RequeueAfter: time.Second}, nil
+	}
 	return ctrl.Result{}, nil
 }
 
@@ -367,9 +377,8 @@ func (r *ShardedReconciler) updateStatusWithRetry(updateFunc func() error) error
 		if err != nil {
 			if errors.IsConflict(err) {
 				// The object has been modified by someone else, fetch the latest version and try again
-				err = r.Get(r.ctx, types.NamespacedName{Name: r.ShardedObject.GetName(), Namespace: r.ShardedObject.GetNamespace()}, r.ShardedObject)
-				if err != nil {
-					return err
+				if getErr := r.Get(r.ctx, types.NamespacedName{Name: r.ShardedObject.GetName(), Namespace: r.ShardedObject.GetNamespace()}, r.ShardedObject); getErr != nil {
+					return getErr
 				}
 			} else {
 				return err
@@ -634,7 +643,7 @@ func (r *ShardedReconciler) GetShardInfo() ([]Shards, bool, error) {
 }
 
 func (r *ShardedReconciler) GetChildKind() string {
-	return r.ChildObject.GetObjectKind().GroupVersionKind().Kind
+	return k8s.KindOf(r.ChildObject)
 }
 
 func (r *ShardedReconciler) GetKind() string {
@@ -667,22 +676,30 @@ func (r *ShardedReconciler) applyObjectsToCluster(objList []NewChildObj) (ctrl.R
 		found := r.ChildObject
 		if err := ctrl.SetControllerReference(r.ShardedObject, current.Obj, r.Scheme); err != nil {
 			logger.Error(err, "unable to set controller reference", "objectKind", current, "objectName", current.Obj.GetName())
+			return ctrl.Result{}, err
 		}
-		err := r.Get(r.ctx, types.NamespacedName{Name: current.Obj.GetName(), Namespace: current.Obj.GetNamespace()}, found)
+		err := r.Get(r.ctx, client.ObjectKeyFromObject(current.Obj), found)
 		if err != nil {
 			if errors.IsNotFound(err) {
 				result, err := r.createObject(current.Obj, current.ShardName)
 				if err != nil {
 					logger.Error(err, "unable to create", "objectKind", k8s.KindOf(found), "objectName", current.Obj.GetName())
 				}
-				return result, nil
+				return result, err
 			} else {
 				logger.Error(err, "unable to get", "objectKind", k8s.KindOf(found), "objectName", current.Obj.GetName())
+				return ctrl.Result{}, err
 			}
 		} else {
+			if _, ok := current.Obj.(*contourv1.HTTPProxy); ok {
+				if err := validateHTTPProxyOwner(found.(*contourv1.HTTPProxy), r.ShardedObject); err != nil {
+					return ctrl.Result{}, err
+				}
+			}
 			_, err := r.updateObject(found, current.Obj, current.ShardName)
 			if err != nil {
 				logger.Error(err, "unable to update", "objectKind", k8s.KindOf(found), "objectName", current.Obj.GetName())
+				return ctrl.Result{}, err
 			}
 			// No update needed, skip
 		}
@@ -705,7 +722,7 @@ func (r *ShardedReconciler) applyObjectsToCluster(objList []NewChildObj) (ctrl.R
 		logger.Error(err, "unable to delete unlisted objects")
 	}
 
-	return result, nil
+	return result, err
 }
 
 func (r *ShardedReconciler) CheckClusterShards() error {
@@ -1096,6 +1113,7 @@ func (r *ShardedReconciler) handleFinalizer(finalizerKey string) (ctrl.Result, e
 	// step 3: check which children should be deleted now, delete them
 	// step 4: if no children left waiting for deletion - remove finalizer, otherwise requeue after finalizerTerminationPeriod
 	waitingForDeletion := 0
+	waitingForHTTPProxyDeletion := false
 	for _, child := range childrenList.Items {
 		var shardName string
 		for shard, status := range *r.ShardedObject.GetCreatedObjects() {
@@ -1126,6 +1144,11 @@ func (r *ShardedReconciler) handleFinalizer(finalizerKey string) (ctrl.Result, e
 		}
 
 		if time.Now().After(deleteAfter) {
+			if httpProxyIsReferenced(&child, childrenList.Items) {
+				waitingForDeletion++
+				waitingForHTTPProxyDeletion = true
+				continue
+			}
 			logger.Info("[finalizer] deleting child", "objectKind", child.GetKind(), "objectName", child.GetName())
 			if err := r.Delete(r.ctx, &child); err != nil {
 				logger.Error(err, "[finalizer] unable to delete child", "objectKind", child.GetKind(), "objectName", child.GetName())
@@ -1133,6 +1156,10 @@ func (r *ShardedReconciler) handleFinalizer(finalizerKey string) (ctrl.Result, e
 			}
 			logger.Info("[finalizer] successfully deleted child from cluster", "objectKind", child.GetKind(), "objectName", child.GetName())
 			metrics.ProcessingCounter.WithLabelValues(r.ctrlName, shardName).Inc()
+			if child.GetKind() == "HTTPProxy" {
+				waitingForDeletion++
+				waitingForHTTPProxyDeletion = true
+			}
 		} else {
 			waitingForDeletion++
 		}
@@ -1161,6 +1188,9 @@ func (r *ShardedReconciler) handleFinalizer(finalizerKey string) (ctrl.Result, e
 		}
 		logger.Info("successfully removed finalizer from object")
 		return ctrl.Result{}, nil
+	}
+	if waitingForHTTPProxyDeletion {
+		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
 	return ctrl.Result{RequeueAfter: *r.FinalizerDeletionTerminationPeriod}, nil
 }
