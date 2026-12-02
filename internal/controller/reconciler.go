@@ -816,21 +816,24 @@ func (r *ShardedReconciler) maxApplyBacklog() time.Duration {
 }
 
 func (r *ShardedReconciler) CheckReshardingConflict(newShard string, objName string) string {
-	for oldShard, objs := range *r.ShardedObject.GetCreatedObjects() {
+	return checkReshardingConflict(*r.ShardedObject.GetCreatedObjects(), newShard, objName)
+}
+
+func checkReshardingConflict(createdObjects map[string][]map[string]string, newShard, objName string) string {
+	for _, obj := range createdObjects[newShard] {
+		if obj["name"] == objName {
+			return ""
+		}
+	}
+	var conflict string
+	for oldShard, objs := range createdObjects {
 		for _, obj := range objs {
-			if obj["name"] == objName && oldShard == newShard {
-				return ""
+			if obj["name"] == objName && (conflict == "" || oldShard < conflict) {
+				conflict = oldShard
 			}
 		}
 	}
-	for oldShard, objs := range *r.ShardedObject.GetCreatedObjects() {
-		for _, obj := range objs {
-			if obj["name"] == objName && oldShard != newShard {
-				return oldShard
-			}
-		}
-	}
-	return ""
+	return conflict
 }
 
 func parseDeleteAfterAnnotation(obj *unstructured.Unstructured) (deleteAfter time.Time, exists bool, err error) {

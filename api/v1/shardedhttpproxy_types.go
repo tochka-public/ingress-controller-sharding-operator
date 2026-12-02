@@ -30,6 +30,14 @@ type ShardedStatus struct {
 	CreatedObjects map[string][]map[string]string `json:"createdObjects"`
 }
 
+// ShardedHTTPProxyStatus records created children and any blocking conflict.
+type ShardedHTTPProxyStatus struct {
+	ShardedStatus `json:",inline"`
+	Phase         string `json:"phase,omitempty"`
+	Reason        string `json:"reason,omitempty"`
+	Message       string `json:"message,omitempty"`
+}
+
 //+kubebuilder:object:root=true
 //+kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="Class",type="string",JSONPath=".spec.template.spec.ingressClassName",description="Class of the Ingress resource"
@@ -39,8 +47,8 @@ type ShardedHTTPProxy struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 
-	Spec   ShardedHTTPProxySpec `json:"spec,omitempty"`
-	Status ShardedStatus        `json:"status,omitempty"`
+	Spec   ShardedHTTPProxySpec   `json:"spec,omitempty"`
+	Status ShardedHTTPProxyStatus `json:"status,omitempty"`
 }
 
 //+kubebuilder:object:root=true

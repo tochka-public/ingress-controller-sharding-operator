@@ -2671,7 +2671,8 @@ spec:
                 type: object
             type: object
           status:
-            description: ShardedHTTPProxyStatus defines the observed state of ShardedHTTPProxy
+            description: ShardedHTTPProxyStatus records created children and any blocking
+              conflict.
             properties:
               createdObjects:
                 additionalProperties:
@@ -2685,6 +2686,12 @@ spec:
                   INSERT ADDITIONAL STATUS FIELD - define observed state of cluster
                   Important: Run "make" to regenerate code after modifying this file
                 type: object
+              message:
+                type: string
+              phase:
+                type: string
+              reason:
+                type: string
             required:
             - createdObjects
             type: object

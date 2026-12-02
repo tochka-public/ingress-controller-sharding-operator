@@ -8,7 +8,6 @@ import (
 
 	"golang.org/x/time/rate"
 	"k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -25,7 +24,8 @@ import (
 type ShardedHTTPProxyReconciler struct {
 	ShardedReconciler
 	*controllerv1.ShardedHTTPProxy
-	ChildObject contourv1.HTTPProxy
+	ChildObject       contourv1.HTTPProxy
+	vhostReservations map[client.ObjectKey]vhostReservation
 }
 
 func (r *ShardedHTTPProxyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -79,6 +79,7 @@ func (r *ShardedHTTPProxyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	err := r.Get(ctx, req.NamespacedName, r.ShardedHTTPProxy)
 	if err != nil {
 		if errors.IsNotFound(err) {
+			delete(r.vhostReservations, req.NamespacedName)
 			r.handleNotFound(r.objKey, logger)
 			return ctrl.Result{}, nil
 		}
@@ -96,6 +97,7 @@ func (r *ShardedHTTPProxyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	}
 
 	if !r.ShardedHTTPProxy.GetObjectMeta().GetDeletionTimestamp().IsZero() {
+		delete(r.vhostReservations, req.NamespacedName)
 		return r.handleFinalizer(*r.FinalizerKey)
 	}
 
@@ -111,11 +113,21 @@ func (r *ShardedHTTPProxyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return r.applyRateLimit(r.objKey, logger)
 	}
 
-	// Convert the ShardedHTTPProxy to multiple HTTPProxy objects
-	httpProxies, err := r.NewHTTPProxiesFromShardedHTTPProxy()
+	proxies, err := r.listHTTPProxies()
 	if err != nil {
-		logger.Error(err, "children object can't be generated")
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, err
+	}
+	httpProxies := r.newHTTPProxiesFromShardedHTTPProxy(proxies)
+	conflict, err := r.checkVirtualHostConflicts(httpProxies, proxies)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := r.updateVirtualHostConflict(conflict); err != nil {
+		return ctrl.Result{}, err
+	}
+	if conflict != "" {
+		delay := *r.TerminationPeriod
+		return ctrl.Result{Requeue: delay <= 0, RequeueAfter: delay}, nil
 	}
 
 	r.updateMetrics()
@@ -227,41 +239,40 @@ func allocatorFor(allocators map[string]*vhostIndexAllocator, prefix string) *vh
 	return a
 }
 
-// listOwnedHTTPProxies returns the children of the sharded object from the
-// typed informer cache. getObjectChildren is deliberately not reused here: it
-// lists unstructured, and controller-runtime bypasses the cache for
-// unstructured reads, so calling it would add a second live LIST of every
-// HTTPProxy in the namespace to every reconcile — at exactly the scale where
-// this bug hurts. The owner filter mirrors getObjectChildren so that the
-// allocator and the deletion pass agree on the child set.
-func (r *ShardedHTTPProxyReconciler) listOwnedHTTPProxies() ([]contourv1.HTTPProxy, error) {
+func (r *ShardedHTTPProxyReconciler) listHTTPProxies() (map[string]*contourv1.HTTPProxy, error) {
 	var list contourv1.HTTPProxyList
 	if err := r.List(r.ctx, &list, client.InNamespace(r.req.Namespace)); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("cannot list HTTPProxies: %w", err)
 	}
-	owned := make([]contourv1.HTTPProxy, 0, len(list.Items))
-	for _, item := range list.Items {
-		for _, owner := range item.GetOwnerReferences() {
-			if owner.Name == r.ShardedObject.GetName() && owner.Kind == r.ShardedObject.GetKind() {
-				owned = append(owned, item)
-				break
-			}
-		}
+	proxies := make(map[string]*contourv1.HTTPProxy, len(list.Items))
+	for i := range list.Items {
+		proxies[list.Items[i].Name] = &list.Items[i]
 	}
-	return owned, nil
+	return proxies, nil
 }
 
 func (r *ShardedHTTPProxyReconciler) NewHTTPProxiesFromShardedHTTPProxy() ([]NewChildObj, error) {
-	var httpProxies []NewChildObj
-
-	children, err := r.listOwnedHTTPProxies()
+	proxies, err := r.listHTTPProxies()
 	if err != nil {
-		return nil, fmt.Errorf("cannot list child HTTPProxies: %w", err)
+		return nil, err
+	}
+	return r.newHTTPProxiesFromShardedHTTPProxy(proxies), nil
+}
+
+func (r *ShardedHTTPProxyReconciler) newHTTPProxiesFromShardedHTTPProxy(proxies map[string]*contourv1.HTTPProxy) []NewChildObj {
+	var httpProxies []NewChildObj
+	var children []contourv1.HTTPProxy
+
+	parent := r.ShardedObject.(*controllerv1.ShardedHTTPProxy)
+	for _, proxy := range proxies {
+		if httpProxyBelongsTo(proxy, parent) {
+			children = append(children, *proxy)
+		}
 	}
 	allocators := vhostAllocators(children)
 
 	for _, shard := range r.Shards {
-		shardedHTTPProxy := r.ShardedObject.(*controllerv1.ShardedHTTPProxy).DeepCopy()
+		shardedHTTPProxy := parent.DeepCopy()
 		if shardedHTTPProxy.Spec.Template.Labels == nil {
 			shardedHTTPProxy.Spec.Template.Labels = make(map[string]string)
 		}
@@ -269,61 +280,38 @@ func (r *ShardedHTTPProxyReconciler) NewHTTPProxiesFromShardedHTTPProxy() ([]New
 			shardedHTTPProxy.Spec.Template.Annotations = make(map[string]string)
 		}
 
-		// mainHTTPProxyName is the name applyObjectsToCluster books in the
-		// status, so it is also the name the resharding conflict has to be
-		// looked up under. Keying the lookup on "<name>-<shardNumber>"
-		// unconditionally asked about the first virtual host child instead of
-		// the main object whenever the class is unsharded, where the main
-		// object keeps the bare name.
-		mainHTTPProxyName := shardedHTTPProxy.Name
-		if r.ShardedObject.GetIngressClassName() != shard.ShardName {
-			mainHTTPProxyName = fmt.Sprintf("%s-%d", shardedHTTPProxy.Name, shard.ShardNumber)
-		}
+		mainHTTPProxyName, tempName, ingressClass, createTemporary := r.httpProxyPlacement(parent, shard, proxies)
+		if createTemporary {
+			// Create a deep copy for the tmp object to modify
+			tempShardedHTTPProxy := shardedHTTPProxy.DeepCopy()
+			tempShardedHTTPProxy.SetName(tempName)
+			tempShardedHTTPProxy.Spec.Template.Labels[*r.AdditionalServiceDiscoveryClassLabel] = ingressClass
+			tempHTTPProxy := r.createHTTPProxy(tempShardedHTTPProxy, tempName, ingressClass, nil)
+			tempHTTPProxy.ObjectMeta.Labels[*r.RootHTTPProxyLabel] = "true"
+			httpProxies = append(httpProxies, NewChildObj{
+				Shard:     shard.ShardNumber,
+				ShardName: shard.ShardName,
+				Obj:       tempHTTPProxy,
+			})
 
-		conflict := r.CheckReshardingConflict(shard.ShardName, mainHTTPProxyName)
-		ingressClass := shard.ShardName
-		tempName := fmt.Sprintf("%s-%d-%s", shardedHTTPProxy.Name, shard.ShardNumber, "tmp")
-		obj := r.ShardedReconciler.ChildObject
+			// Handle virtual hosts for the tmp object
+			if serverAlias, exists := tempShardedHTTPProxy.Annotations[*r.VirtualHostsHTTPProxyAnnotation]; exists && serverAlias != "" {
+				hosts := strings.Split(serverAlias, ",")
+				alloc := allocatorFor(allocators, tempName)
 
-		if err := r.Get(r.ctx, types.NamespacedName{Name: tempName, Namespace: shardedHTTPProxy.GetNamespace()}, obj); err != nil {
-			if errors.IsNotFound(err) && conflict != "" {
-				// Create a deep copy for the tmp object to modify
-				tempShardedHTTPProxy := shardedHTTPProxy.DeepCopy()
-				tempShardedHTTPProxy.SetName(tempName)
-				tempShardedHTTPProxy.Spec.Template.Labels[*r.AdditionalServiceDiscoveryClassLabel] = conflict
-				tempHTTPProxy := r.createHTTPProxy(tempShardedHTTPProxy, tempName, conflict, nil)
-				tempHTTPProxy.ObjectMeta.Labels[*r.RootHTTPProxyLabel] = "true"
-				httpProxies = append(httpProxies, NewChildObj{
-					Shard:     shard.ShardNumber,
-					ShardName: shard.ShardName,
-					Obj:       tempHTTPProxy,
-				})
+				for _, host := range hosts {
+					virtualHost := newVirtualHostFromTemplate(tempShardedHTTPProxy.Spec.Template.Spec.VirtualHost, host)
 
-				// Handle virtual hosts for the tmp object
-				if serverAlias, exists := tempShardedHTTPProxy.Annotations[*r.VirtualHostsHTTPProxyAnnotation]; exists && serverAlias != "" {
-					hosts := strings.Split(serverAlias, ",")
-					alloc := allocatorFor(allocators, tempName)
+					httpProxy := r.createHTTPProxy(tempShardedHTTPProxy, fmt.Sprintf("%s-%d", tempName, alloc.indexFor(host)), ingressClass, virtualHost)
 
-					for _, host := range hosts {
-						virtualHost := newVirtualHostFromTemplate(tempShardedHTTPProxy.Spec.Template.Spec.VirtualHost, host)
-
-						httpProxy := r.createHTTPProxy(tempShardedHTTPProxy, fmt.Sprintf("%s-%d", tempName, alloc.indexFor(host)), conflict, virtualHost)
-
-						httpProxies = append(httpProxies, NewChildObj{
-							Shard:     shard.ShardNumber,
-							ShardName: shard.ShardName,
-							Obj:       httpProxy,
-						})
-					}
+					httpProxies = append(httpProxies, NewChildObj{
+						Shard:     shard.ShardNumber,
+						ShardName: shard.ShardName,
+						Obj:       httpProxy,
+					})
 				}
-				tempShardedHTTPProxy.Spec.Template.Annotations["old-shard"] = conflict
-				ingressClass = conflict
 			}
-		} else {
-			if oldClass, ok := r.checkTmpObjAnnotations(obj.GetAnnotations()); ok {
-				ingressClass = oldClass
-				conflict = oldClass
-			}
+			tempShardedHTTPProxy.Spec.Template.Annotations["old-shard"] = ingressClass
 		}
 
 		shardedHTTPProxy.Spec.Template.Labels[*r.AdditionalServiceDiscoveryClassLabel] = ingressClass
@@ -362,7 +350,24 @@ func (r *ShardedHTTPProxyReconciler) NewHTTPProxiesFromShardedHTTPProxy() ([]New
 			}
 		}
 	}
-	return httpProxies, nil
+	return httpProxies
+}
+
+func (r *ShardedHTTPProxyReconciler) httpProxyPlacement(parent *controllerv1.ShardedHTTPProxy, shard Shards, proxies map[string]*contourv1.HTTPProxy) (mainName, tempName, class string, createTemporary bool) {
+	// Resharding looks up the main child under the same name recorded in status.
+	mainName = parent.Name
+	if parent.GetIngressClassName() != shard.ShardName {
+		mainName = fmt.Sprintf("%s-%d", parent.Name, shard.ShardNumber)
+	}
+	tempName = fmt.Sprintf("%s-%d-tmp", parent.Name, shard.ShardNumber)
+	if temp := proxies[tempName]; temp != nil {
+		if oldClass, ok := r.checkTmpObjAnnotations(temp.Annotations); ok {
+			return mainName, tempName, oldClass, false
+		}
+	} else if oldClass := checkReshardingConflict(parent.Status.CreatedObjects, shard.ShardName, mainName); oldClass != "" {
+		return mainName, tempName, oldClass, true
+	}
+	return mainName, tempName, shard.ShardName, false
 }
 
 // newVirtualHostFromTemplate copies the template's VirtualHost (all fields, current and future)
