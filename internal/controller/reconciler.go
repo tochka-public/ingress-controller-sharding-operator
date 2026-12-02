@@ -103,6 +103,9 @@ type ChildObject interface {
 }
 
 type NewChildObj struct {
+	// Vhost is planned from the parent annotation, never inferred from child spec.
+	Vhost *httpProxyVhost
+
 	Shard     int
 	ShardName string
 	Obj       client.Object
@@ -339,10 +342,16 @@ func (r *ShardedReconciler) deleteUnlistedObjects(currentList map[string][]map[s
 				obj := &unstructured.Unstructured{}
 				obj.SetKind(objStatus["kind"])
 				obj.SetAPIVersion(shdObj.GetObject().GetObjectKind().GroupVersionKind().Version)
+				if objStatus["kind"] == "HTTPProxy" {
+					obj.SetAPIVersion(contourv1.GroupVersion.String())
+				}
 				obj.SetNamespace(shdObj.GetNamespace())
 				obj.SetName(objStatus["name"])
-				if err := r.Client.Get(r.ctx, client.ObjectKey{Namespace: obj.GetNamespace(), Name: obj.GetName()}, obj); err != nil {
-					// If it does not exist, delete the object from the status
+				if err := r.childReader().Get(r.ctx, client.ObjectKey{Namespace: obj.GetNamespace(), Name: obj.GetName()}, obj); err != nil {
+					if !errors.IsNotFound(err) {
+						return ctrl.Result{}, err
+					}
+					// Only confirmed absence releases the status reservation.
 					err := r.delFromCreatedObjects(objStatus["name"])
 					if err != nil {
 						logger.Error(err, "unable to update status", "objectKind", k8s.KindOf(shdObj), "objectName", obj.GetName())
@@ -681,9 +690,15 @@ func (r *ShardedReconciler) applyObjectsToCluster(objList []NewChildObj) (ctrl.R
 		err := r.Get(r.ctx, client.ObjectKeyFromObject(current.Obj), found)
 		if err != nil {
 			if errors.IsNotFound(err) {
+				if err := r.reserveVhost(current); err != nil {
+					return ctrl.Result{}, err
+				}
 				result, err := r.createObject(current.Obj, current.ShardName)
 				if err != nil {
 					logger.Error(err, "unable to create", "objectKind", k8s.KindOf(found), "objectName", current.Obj.GetName())
+				}
+				if err == nil {
+					err = r.completeVhost(current)
 				}
 				return result, err
 			} else {
@@ -696,9 +711,18 @@ func (r *ShardedReconciler) applyObjectsToCluster(objList []NewChildObj) (ctrl.R
 					return ctrl.Result{}, err
 				}
 			}
+			if err := r.settlePendingVhost(current, found); err != nil {
+				return ctrl.Result{}, err
+			}
+			if err := r.reserveVhost(current); err != nil {
+				return ctrl.Result{}, err
+			}
 			_, err := r.updateObject(found, current.Obj, current.ShardName)
 			if err != nil {
 				logger.Error(err, "unable to update", "objectKind", k8s.KindOf(found), "objectName", current.Obj.GetName())
+				return ctrl.Result{}, err
+			}
+			if err := r.completeVhost(current); err != nil {
 				return ctrl.Result{}, err
 			}
 			// No update needed, skip

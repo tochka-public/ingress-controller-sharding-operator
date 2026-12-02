@@ -33,6 +33,10 @@ func handoffChild(parent *controllerv1.ShardedHTTPProxy, name, host string) *con
 	return proxy
 }
 
+func recordPublished(parent *controllerv1.ShardedHTTPProxy, name, host, class string) {
+	parent.Status.CreatedObjects = map[string][]map[string]string{class: {{"kind": "HTTPProxy", "name": name, "fqdn": host, "ingressClassName": class}}}
+}
+
 func readHandoffChild(t *testing.T, r *ShardedHTTPProxyReconciler, name string) *contourv1.HTTPProxy {
 	t.Helper()
 	proxy := &contourv1.HTTPProxy{}
@@ -76,6 +80,8 @@ func TestDuplicateVhostBlocksWholeParentAndRecoversAfterActualDeletion(t *testin
 			g := NewWithT(t)
 			stable := handoffParent("stable", "example.com")
 			stable.Namespace = "other"
+			stable.Finalizers = []string{"test/hold-parent"}
+			recordPublished(stable, "stable-0", "example.com", testNewShardClass)
 			root := handoffChild(stable, "stable-0", "EXAMPLE.COM")
 			root.Finalizers = []string{"test/hold"}
 			parent := handoffParent("canary", hosts)
@@ -84,9 +90,8 @@ func TestDuplicateVhostBlocksWholeParentAndRecoversAfterActualDeletion(t *testin
 			g.Expect(ownedVhostChildren(t, r)).To(BeEmpty())
 			g.Expect(parent.Status.CurrentStatus).To(Equal("Error"))
 			g.Expect(parent.Status.Reason).To(Equal("DuplicateVhost"))
-			g.Expect(parent.Status.Message).To(ContainSubstring("HTTPProxy other/stable-0"))
-			// Deleting a parent releases its reservation, but a root with a finalizer
-			// remains an actual conflict until the API no longer returns it.
+			g.Expect(parent.Status.Message).To(ContainSubstring("ShardedHTTPProxy other/stable"))
+			// The deleting parent retains its reservation through finalization.
 			g.Expect(r.Delete(r.ctx, stable)).To(Succeed())
 			g.Expect(r.Delete(r.ctx, root)).To(Succeed())
 			reconcileVhost(t, r)
@@ -94,6 +99,9 @@ func TestDuplicateVhostBlocksWholeParentAndRecoversAfterActualDeletion(t *testin
 			g.Expect(r.Get(r.ctx, client.ObjectKeyFromObject(root), root)).To(Succeed())
 			root.Finalizers = nil
 			g.Expect(r.Update(r.ctx, root)).To(Succeed())
+			g.Expect(r.Get(r.ctx, client.ObjectKeyFromObject(stable), stable)).To(Succeed())
+			stable.Finalizers = nil
+			g.Expect(r.Update(r.ctx, stable)).To(Succeed())
 			restarted := readyVhostReconciler(t, parent)
 			restarted.Client = r.Client
 			restarted.initApplyPlan(testNewShardClass)
@@ -120,7 +128,7 @@ func TestDuplicateVhostRetainsServingChildrenAndCreatedObjectsOnSpecConflict(t *
 	}
 	before := parent.DeepCopy().Status.CreatedObjects
 	original := readHandoffChild(t, r, "canary-0")
-	foreign := vhostChild("foreign", "occupied.com", testNewShardClass)
+	foreign := handoffParent("a-foreign", "occupied.com")
 	g.Expect(r.Create(r.ctx, foreign)).To(Succeed())
 	parent.Annotations[testVHAnnotation] = "original.com,occupied.com"
 	g.Expect(r.Update(r.ctx, parent)).To(Succeed())
@@ -175,9 +183,10 @@ func TestDuplicateVhostHonorsEffectiveClass(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
 			parent := handoffParent("canary", "example.com")
-			root := vhostChild("foreign", "EXAMPLE.COM", tc.spec)
-			root.Annotations = tc.annotations
-			r := readyVhostReconciler(t, parent, root)
+			foreign := handoffParent("a-foreign", "EXAMPLE.COM")
+			foreign.Spec.Template.Spec.IngressClassName = tc.spec
+			foreign.Spec.Template.Annotations = tc.annotations
+			r := readyVhostReconciler(t, parent, foreign)
 			for i := 0; i < 5; i++ {
 				reconcileVhost(t, r)
 			}
@@ -202,7 +211,7 @@ func TestDuplicateVhostUsesLiveAPIAndPropagatesFailures(t *testing.T) {
 	g := NewWithT(t)
 	parent := handoffParent("canary", "example.com")
 	r := readyVhostReconciler(t, parent)
-	r.APIReader = fake.NewClientBuilder().WithScheme(r.Scheme).WithObjects(vhostChild("foreign", "example.com", testNewShardClass)).Build()
+	r.APIReader = fake.NewClientBuilder().WithScheme(r.Scheme).WithObjects(handoffParent("a-foreign", "example.com")).Build()
 	reconcileVhost(t, r)
 	g.Expect(ownedVhostChildren(t, r)).To(BeEmpty())
 	g.Expect(parent.Status.Reason).To(Equal("DuplicateVhost"))
@@ -216,8 +225,7 @@ func TestDuplicateVhostEnqueuesParentsWithoutChildren(t *testing.T) {
 	g := NewWithT(t)
 	parent := handoffParent("canary", "example.com")
 	r := readyVhostReconciler(t, parent)
-	departing := vhostChild("foreign", "EXAMPLE.COM", testNewShardClass)
-	departing.Namespace = "other"
+	departing := handoffChild(parent, "canary-0", "unrelated-child-spec.com")
 	expected := []ctrl.Request{{NamespacedName: client.ObjectKeyFromObject(parent)}}
 	g.Expect(enqueueVhostParents(r.ctx, r.Client, departing, testVHAnnotation)).To(Equal(expected))
 	g.Expect(enqueueVhostParents(r.ctx, r.Client, parent, testVHAnnotation)).To(Equal(expected))
@@ -346,7 +354,7 @@ func TestDuplicateVhostAPIFailureDoesNotCreateChildrenOrConflictStatus(t *testin
 	g.Expect(ownedVhostChildren(t, r)).To(BeEmpty())
 }
 
-func TestDuplicateVhostDeletingParentWithoutRootsDoesNotReserve(t *testing.T) {
+func TestDuplicateVhostDeletingParentWithoutRootsStillReserves(t *testing.T) {
 	g := NewWithT(t)
 	older := handoffParent("a", "example.com")
 	older.Finalizers = []string{"test/hold"}
@@ -356,8 +364,8 @@ func TestDuplicateVhostDeletingParentWithoutRootsDoesNotReserve(t *testing.T) {
 	for i := 0; i < 5; i++ {
 		reconcileVhost(t, r)
 	}
-	g.Expect(newer.Status.Reason).To(BeEmpty())
-	g.Expect(readHandoffChild(t, r, "b-0").Spec.VirtualHost.Fqdn).To(Equal("example.com"))
+	g.Expect(newer.Status.Reason).To(Equal("DuplicateVhost"))
+	g.Expect(ownedVhostChildren(t, r)).To(BeEmpty())
 }
 
 func TestDuplicateVhostStatusRetryPreservesConcurrentCreatedObjects(t *testing.T) {

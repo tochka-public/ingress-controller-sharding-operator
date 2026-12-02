@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"sort"
 	"strings"
 
@@ -25,15 +26,15 @@ func vhostKey(class, host string) string {
 }
 
 // Match Contour's annotation precedence, including an explicitly empty annotation.
-func httpProxyClass(proxy *contourv1.HTTPProxy) string {
-	class, present := proxy.Annotations["projectcontour.io/ingress.class"]
+func effectiveHTTPProxyClass(annotations map[string]string, specClass string) string {
+	class, present := annotations["projectcontour.io/ingress.class"]
 	if !present {
-		class = proxy.Annotations["kubernetes.io/ingress.class"]
+		class = annotations["kubernetes.io/ingress.class"]
 	}
 	if class != "" {
 		return class
 	}
-	return proxy.Spec.IngressClassName
+	return specClass
 }
 
 func (r *ShardedReconciler) childReader() client.Reader {
@@ -70,81 +71,135 @@ func olderVhostOwner(a, b client.Object) bool {
 	return client.ObjectKeyFromObject(a).String() < client.ObjectKeyFromObject(b).String()
 }
 
-// Check the entire child set before the first write, including the backend.
-// A single worker and leader election serialize operator publications; live
-// reads make the previous worker's writes visible before another parent acts.
-func (r *ShardedHTTPProxyReconciler) duplicateVhost(children []NewChildObj) (string, error) {
-	desired := map[string]*contourv1.HTTPProxy{}
-	for _, child := range children {
-		proxy := child.Obj.(*contourv1.HTTPProxy)
-		if proxy.Spec.VirtualHost != nil {
-			desired[vhostKey(httpProxyClass(proxy), proxy.Spec.VirtualHost.Fqdn)] = proxy
+// desiredParentVhosts reads domains only from the parent annotation. During
+// migration, status shard keys conservatively include the old placement too.
+func (r *ShardedHTTPProxyReconciler) desiredParentVhosts(parent *controllerv1.ShardedHTTPProxy) map[string]httpProxyVhost {
+	result := map[string]httpProxyVhost{}
+	all := r.AllShardsPlacementAnnotation != nil && parent.Annotations[*r.AllShardsPlacementAnnotation] == "true"
+	shards, _, err := getShardInfo(parent.Namespace, parent.GetIngressClassName(), r.MaxShards, all)
+	if err != nil {
+		return result
+	}
+	classes := map[string]bool{}
+	for _, shard := range shards {
+		classes[shard.ShardName] = true
+	}
+	for class, entries := range parent.Status.CreatedObjects {
+		classes[class] = true
+		for _, entry := range entries {
+			for _, claim := range entryVhosts(entry) {
+				classes[claim.Class] = true
+			}
+		}
+	}
+	for _, host := range annotationHosts(parent, *r.VirtualHostsHTTPProxyAnnotation) {
+		for class := range classes {
+			effective := effectiveHTTPProxyClass(parent.Spec.Template.Annotations, class)
+			result[vhostKey(effective, host)] = httpProxyVhost{host, effective}
+		}
+	}
+	return result
+}
+
+// A status entry reserves its domain even when publication was interrupted.
+// Only live metadata determines whether that reservation is already serving.
+func (r *ShardedHTTPProxyReconciler) parentVhostClaims(parent *controllerv1.ShardedHTTPProxy, interested map[string]httpProxyVhost) (map[string]bool, error) {
+	result := map[string]bool{}
+	for _, entries := range parent.Status.CreatedObjects {
+		for _, entry := range entries {
+			if entry["kind"] != "HTTPProxy" || entry["fqdn"] == "" {
+				continue
+			}
+			relevant := false
+			for _, claim := range entryVhosts(entry) {
+				if _, ok := interested[vhostKey(claim.Class, claim.FQDN)]; ok {
+					relevant = true
+					break
+				}
+			}
+			if !relevant {
+				continue
+			}
+			exists, err := r.vhostRootExists(parent, entry["name"])
+			if err != nil {
+				return nil, err
+			}
+			for _, claim := range entryVhosts(entry) {
+				key := vhostKey(claim.Class, claim.FQDN)
+				result[key] = result[key] || exists
+			}
+		}
+	}
+	return result, nil
+}
+
+func (r *ShardedHTTPProxyReconciler) duplicateVhost(plans []NewChildObj) (string, error) {
+	desired := r.desiredParentVhosts(r.ShardedHTTPProxy)
+	// Migration can temporarily publish on a class preserved by the tmp
+	// backend. Take only the placement from the plan; domains still come
+	// exclusively from the parent's annotation.
+	for _, plan := range plans {
+		if plan.Vhost == nil {
+			continue
+		}
+		for _, host := range annotationHosts(r.ShardedHTTPProxy, *r.VirtualHostsHTTPProxyAnnotation) {
+			desired[vhostKey(plan.Vhost.Class, host)] = httpProxyVhost{host, plan.Vhost.Class}
 		}
 	}
 	if len(desired) == 0 {
 		return "", nil
 	}
-	var proxies contourv1.HTTPProxyList
-	if err := r.childReader().List(r.ctx, &proxies); err != nil {
-		return "", fmt.Errorf("check virtual host ownership: %w", err)
-	}
-	sort.Slice(proxies.Items, func(i, j int) bool {
-		return client.ObjectKeyFromObject(&proxies.Items[i]).String() < client.ObjectKeyFromObject(&proxies.Items[j]).String()
-	})
-	active := map[string]bool{}
-	for i := range proxies.Items {
-		proxy := &proxies.Items[i]
-		if proxy.Spec.VirtualHost == nil {
-			continue
-		}
-		key := vhostKey(httpProxyClass(proxy), proxy.Spec.VirtualHost.Fqdn)
-		wanted := desired[key]
-		if wanted == nil {
-			continue
-		}
-		if ownedHTTPProxy(proxy, r.ShardedHTTPProxy) {
-			active[key] = true
-			continue
-		}
-		return fmt.Sprintf("Domain %s on ingress class %s is occupied by HTTPProxy %s", wanted.Spec.VirtualHost.Fqdn, strings.SplitN(key, "\n", 2)[0], client.ObjectKeyFromObject(proxy)), nil
-	}
-	// Parents reserve their requested domains before even their backend exists.
-	// An active root always takes precedence over a waiting parent's reservation.
 	var parents controllerv1.ShardedHTTPProxyList
 	if err := r.childReader().List(r.ctx, &parents); err != nil {
-		return "", fmt.Errorf("check waiting virtual host owners: %w", err)
+		return "", fmt.Errorf("check virtual host parents: %w", err)
 	}
 	sort.Slice(parents.Items, func(i, j int) bool { return olderVhostOwner(&parents.Items[i], &parents.Items[j]) })
+	own, err := r.parentVhostClaims(r.ShardedHTTPProxy, desired)
+	if err != nil {
+		return "", err
+	}
+	keys := make([]string, 0, len(desired))
+	for key := range desired {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
 	for i := range parents.Items {
 		parent := &parents.Items[i]
-		if client.ObjectKeyFromObject(parent) == client.ObjectKeyFromObject(r.ShardedHTTPProxy) || !parent.DeletionTimestamp.IsZero() || !olderVhostOwner(parent, r.ShardedHTTPProxy) {
+		if client.ObjectKeyFromObject(parent) == client.ObjectKeyFromObject(r.ShardedHTTPProxy) {
 			continue
 		}
-		all := r.AllShardsPlacementAnnotation != nil && parent.Annotations[*r.AllShardsPlacementAnnotation] == "true"
-		shards, _, err := getShardInfo(parent.Namespace, parent.GetIngressClassName(), r.MaxShards, all)
+		claims, err := r.parentVhostClaims(parent, desired)
 		if err != nil {
-			// Unconfigured parents cannot publish children.
-			continue
+			return "", err
 		}
-		classes := map[string]bool{}
-		for _, shard := range shards {
-			classes[shard.ShardName] = true
-		}
-		// During a class migration, children may still serve an old status class.
-		for class := range parent.Status.CreatedObjects {
-			classes[class] = true
-		}
-		for _, host := range desiredHostIndexValues(parent, *r.VirtualHostsHTTPProxyAnnotation) {
-			for class := range classes {
-				proxy := &contourv1.HTTPProxy{ObjectMeta: metav1.ObjectMeta{Annotations: parent.Spec.Template.Annotations}, Spec: contourv1.HTTPProxySpec{IngressClassName: class}}
-				key := vhostKey(httpProxyClass(proxy), host)
-				if wanted := desired[key]; wanted != nil && !active[key] {
-					return fmt.Sprintf("Domain %s on ingress class %s is reserved by ShardedHTTPProxy %s", wanted.Spec.VirtualHost.Fqdn, strings.SplitN(key, "\n", 2)[0], client.ObjectKeyFromObject(parent)), nil
-				}
+		requests := r.desiredParentVhosts(parent)
+		for _, key := range keys {
+			_, held := claims[key]
+			_, requested := requests[key]
+			// Deleting parents retain their full reservation until they disappear.
+			blocked := claims[key] || (!parent.DeletionTimestamp.IsZero() && (held || requested)) ||
+				(!own[key] && olderVhostOwner(parent, r.ShardedHTTPProxy) && (held || requested))
+			if blocked {
+				claim := desired[key]
+				return fmt.Sprintf("Domain %s on ingress class %s is occupied or reserved by ShardedHTTPProxy %s", claim.FQDN, strings.SplitN(key, "\n", 2)[0], client.ObjectKeyFromObject(parent)), nil
 			}
 		}
 	}
 	return "", nil
+}
+
+func (r *ShardedReconciler) vhostRootExists(parent client.Object, name string) (bool, error) {
+	obj := &metav1.PartialObjectMetadata{}
+	obj.SetGroupVersionKind(contourv1.GroupVersion.WithKind("HTTPProxy"))
+	err := r.childReader().Get(r.ctx, client.ObjectKey{Namespace: parent.GetNamespace(), Name: name}, obj)
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("check HTTPProxy metadata: %w", err)
+	}
+	owner := metav1.GetControllerOf(obj)
+	return owner != nil && owner.UID == parent.GetUID() && owner.Name == parent.GetName() && owner.Kind == "ShardedHTTPProxy" && owner.APIVersion == controllerv1.GroupVersion.String(), nil
 }
 
 func (r *ShardedHTTPProxyReconciler) setDuplicateVhostStatus(message string) error {
@@ -161,7 +216,7 @@ func (r *ShardedHTTPProxyReconciler) setDuplicateVhostStatus(message string) err
 	})
 }
 
-func desiredHostIndexValues(obj client.Object, annotation string) []string {
+func annotationHosts(obj client.Object, annotation string) []string {
 	hosts := obj.GetAnnotations()[annotation]
 	if hosts == "" {
 		return nil
@@ -178,6 +233,28 @@ func desiredHostIndexValues(obj client.Object, annotation string) []string {
 	return values
 }
 
+// Include historical and pending domains so status-only changes wake waiters.
+func desiredHostIndexValues(obj client.Object, annotation string) []string {
+	hosts := annotationHosts(obj, annotation)
+	if parent, ok := obj.(*controllerv1.ShardedHTTPProxy); ok {
+		for _, entries := range parent.Status.CreatedObjects {
+			for _, entry := range entries {
+				for _, claim := range entryVhosts(entry) {
+					hosts = append(hosts, strings.ToLower(claim.FQDN))
+				}
+			}
+		}
+	}
+	sort.Strings(hosts)
+	result := []string{}
+	for _, host := range hosts {
+		if len(result) == 0 || result[len(result)-1] != host {
+			result = append(result, host)
+		}
+	}
+	return result
+}
+
 // Index parents rather than children: blocked parents have no children to watch.
 // Capture the reader and annotation in setup; event handlers must not access the
 // mutable per-request state held by the reconciler.
@@ -185,9 +262,21 @@ func enqueueVhostParents(ctx context.Context, reader client.Reader, obj client.O
 	var hosts []string
 	switch proxy := obj.(type) {
 	case *contourv1.HTTPProxy:
-		if proxy.Spec.VirtualHost != nil {
-			hosts = []string{strings.ToLower(proxy.Spec.VirtualHost.Fqdn)}
+		owner := metav1.GetControllerOf(proxy)
+		if owner == nil || owner.Kind != "ShardedHTTPProxy" || owner.APIVersion != controllerv1.GroupVersion.String() {
+			return nil
 		}
+		var parent controllerv1.ShardedHTTPProxy
+		if err := reader.Get(ctx, client.ObjectKey{Namespace: proxy.Namespace, Name: owner.Name}, &parent); err != nil {
+			if !apierrors.IsNotFound(err) {
+				log.FromContext(ctx).Error(err, "unable to find virtual host parent")
+			}
+			return nil
+		}
+		if parent.UID != owner.UID {
+			return nil
+		}
+		hosts = desiredHostIndexValues(&parent, annotation)
 	case *controllerv1.ShardedHTTPProxy:
 		hosts = desiredHostIndexValues(proxy, annotation)
 	}

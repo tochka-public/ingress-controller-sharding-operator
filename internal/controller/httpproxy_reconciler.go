@@ -110,6 +110,8 @@ func (r *ShardedHTTPProxyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, err
 	}
 
+	observedGeneration := r.Generation
+	observedHosts := r.Annotations[*r.VirtualHostsHTTPProxyAnnotation]
 	// Convert the ShardedHTTPProxy to multiple HTTPProxy objects
 	httpProxies, err := r.NewHTTPProxiesFromShardedHTTPProxy()
 	if err != nil {
@@ -117,6 +119,9 @@ func (r *ShardedHTTPProxyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, err
 	}
 
+	if err := r.syncVhostStatus(httpProxies); err != nil {
+		return ctrl.Result{}, err
+	}
 	message, err := r.duplicateVhost(httpProxies)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -130,6 +135,9 @@ func (r *ShardedHTTPProxyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	}
 	if err := r.setDuplicateVhostStatus(""); err != nil {
 		return ctrl.Result{}, err
+	}
+	if r.Generation != observedGeneration || r.Annotations[*r.VirtualHostsHTTPProxyAnnotation] != observedHosts {
+		return ctrl.Result{}, fmt.Errorf("ShardedHTTPProxy changed during preflight; retry reconciliation")
 	}
 	if !r.keyWaited(r.objKey) && !recovering {
 		return r.applyRateLimit(r.objKey, logger)
@@ -329,6 +337,7 @@ func (r *ShardedHTTPProxyReconciler) NewHTTPProxiesFromShardedHTTPProxy() ([]New
 							Shard:     shard.ShardNumber,
 							ShardName: shard.ShardName,
 							Obj:       httpProxy,
+							Vhost:     &httpProxyVhost{host, effectiveHTTPProxyClass(tempShardedHTTPProxy.Spec.Template.Annotations, conflict)},
 						})
 					}
 				}
@@ -374,6 +383,7 @@ func (r *ShardedHTTPProxyReconciler) NewHTTPProxiesFromShardedHTTPProxy() ([]New
 					Shard:     shard.ShardNumber,
 					ShardName: shard.ShardName,
 					Obj:       httpProxy,
+					Vhost:     &httpProxyVhost{host, effectiveHTTPProxyClass(shardedHTTPProxy.Spec.Template.Annotations, ingressClass)},
 				})
 			}
 		}
