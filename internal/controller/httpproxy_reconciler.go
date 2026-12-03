@@ -122,16 +122,31 @@ func (r *ShardedHTTPProxyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if err := r.updateVirtualHostConflict(conflict); err != nil {
-		return ctrl.Result{}, err
-	}
 	if conflict != "" {
+		if err := r.updateHTTPProxyPhase("Error", duplicateVhostReason, conflict); err != nil {
+			return ctrl.Result{}, err
+		}
 		delay := *r.TerminationPeriod
 		return ctrl.Result{Requeue: delay <= 0, RequeueAfter: delay}, nil
 	}
 
 	r.updateMetrics()
-	return r.applyObjectsToCluster(httpProxies)
+	result, completed, err := r.applyChildObjects(httpProxies)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if !completed {
+		return result, r.updateHTTPProxyPhase("NotReconciled", "", "")
+	}
+	for _, child := range httpProxies {
+		created := r.GetCreatedObjects()
+		if !findInStatus(child.ShardName, "HTTPProxy", child.Obj.GetName(), created) {
+			if err := r.addToStatus("HTTPProxy", child.Obj.GetName(), child.ShardName, created); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+	}
+	return result, r.updateHTTPProxyPhase("Valid", "", "")
 }
 
 // splitIndexedName splits "app-0-12" into ("app-0", 12). Only the canonical

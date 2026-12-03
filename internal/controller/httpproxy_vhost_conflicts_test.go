@@ -170,10 +170,23 @@ func TestDuplicateVhostWaitsForActualRelease(t *testing.T) {
 	g.Expect(r.Update(r.ctx, child)).To(Succeed())
 	g.Expect(reconcileVhost(t, r, waiting).RequeueAfter).To(BeZero())
 	g.Expect(r.Get(r.ctx, client.ObjectKeyFromObject(waiting), waiting)).To(Succeed())
-	g.Expect(waiting.Status.Phase).To(BeEmpty())
+	g.Expect(waiting.Status.Phase).To(Equal("NotReconciled"))
 	g.Expect(waiting.Status.Reason).To(BeEmpty())
 	g.Expect(waiting.Status.Message).To(BeEmpty())
 	g.Expect(waiting.Status.CreatedObjects[testNewShardClass]).To(ContainElement(map[string]string{"name": "waiting", "kind": "HTTPProxy"}))
+	for i := 0; i < 2; i++ {
+		reconcileVhost(t, r, waiting)
+		g.Expect(r.Get(r.ctx, client.ObjectKeyFromObject(waiting), waiting)).To(Succeed())
+		g.Expect(waiting.Status.Phase).To(Equal("NotReconciled"))
+	}
+	reconcileVhost(t, r, waiting)
+	g.Expect(r.Get(r.ctx, client.ObjectKeyFromObject(waiting), waiting)).To(Succeed())
+	g.Expect(waiting.Status.Phase).To(Equal("Valid"))
+	g.Expect(waiting.Status.CreatedObjects[testNewShardClass]).To(HaveLen(3))
+	version := waiting.ResourceVersion
+	reconcileVhost(t, r, waiting)
+	g.Expect(r.Get(r.ctx, client.ObjectKeyFromObject(waiting), waiting)).To(Succeed())
+	g.Expect(waiting.ResourceVersion).To(Equal(version))
 }
 
 func TestDuplicateVhostUnmanagedProxyDeletion(t *testing.T) {

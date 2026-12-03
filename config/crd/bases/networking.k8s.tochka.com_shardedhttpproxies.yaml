@@ -2675,6 +2675,8 @@ spec:
                 type: object
             type: object
           status:
+            default:
+              createdObjects: {}
             description: ShardedHTTPProxyStatus records created children and any blocking
               conflict.
             properties:
@@ -2693,6 +2695,7 @@ spec:
               message:
                 type: string
               phase:
+                default: NotReconciled
                 type: string
               reason:
                 type: string

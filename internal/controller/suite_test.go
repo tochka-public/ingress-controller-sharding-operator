@@ -9,6 +9,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -26,6 +27,16 @@ import (
 var cfg *rest.Config
 var k8sClient client.Client
 var testEnv *envtest.Environment
+
+var _ = It("defaults a new ShardedHTTPProxy to NotReconciled", func(ctx SpecContext) {
+	proxy := &controllerv1.ShardedHTTPProxy{
+		ObjectMeta: metav1.ObjectMeta{Name: "status-default", Namespace: "default"},
+	}
+	Expect(k8sClient.Create(ctx, proxy)).To(Succeed())
+	stored := &controllerv1.ShardedHTTPProxy{}
+	Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(proxy), stored)).To(Succeed())
+	Expect(stored.Status.Phase).To(Equal("NotReconciled"))
+})
 
 func TestControllers(t *testing.T) {
 	RegisterFailHandler(Fail)

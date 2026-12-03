@@ -33,9 +33,10 @@ type ShardedStatus struct {
 // ShardedHTTPProxyStatus records created children and any blocking conflict.
 type ShardedHTTPProxyStatus struct {
 	ShardedStatus `json:",inline"`
-	Phase         string `json:"phase,omitempty"`
-	Reason        string `json:"reason,omitempty"`
-	Message       string `json:"message,omitempty"`
+	// +kubebuilder:default=NotReconciled
+	Phase   string `json:"phase,omitempty"`
+	Reason  string `json:"reason,omitempty"`
+	Message string `json:"message,omitempty"`
 }
 
 //+kubebuilder:object:root=true
@@ -48,7 +49,8 @@ type ShardedHTTPProxy struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 
-	Spec   ShardedHTTPProxySpec   `json:"spec,omitempty"`
+	Spec ShardedHTTPProxySpec `json:"spec,omitempty"`
+	// +kubebuilder:default:={"createdObjects":{}}
 	Status ShardedHTTPProxyStatus `json:"status,omitempty"`
 }
 

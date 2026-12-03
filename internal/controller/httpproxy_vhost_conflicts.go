@@ -200,18 +200,11 @@ func (r *ShardedHTTPProxyReconciler) reserveVhosts(key client.ObjectKey, candida
 	r.vhostReservations[key] = vhostReservation{uid: candidate.parent.UID, keys: pending}
 }
 
-func (r *ShardedHTTPProxyReconciler) updateVirtualHostConflict(message string) error {
+func (r *ShardedHTTPProxyReconciler) updateHTTPProxyPhase(phase, reason, message string) error {
 	status := &r.ShardedHTTPProxy.Status
-	if message == "" {
-		if status.Reason != duplicateVhostReason {
-			return nil
-		}
-		status.Phase, status.Reason, status.Message = "", "", ""
-	} else {
-		if status.Phase == "Error" && status.Reason == duplicateVhostReason && status.Message == message {
-			return nil
-		}
-		status.Phase, status.Reason, status.Message = "Error", duplicateVhostReason, message
+	if status.Phase == phase && status.Reason == reason && status.Message == message {
+		return nil
 	}
+	status.Phase, status.Reason, status.Message = phase, reason, message
 	return r.updateStatus()
 }
