@@ -30,6 +30,9 @@ type vhostCandidate struct {
 }
 
 func httpProxyBelongsTo(proxy *contourv1.HTTPProxy, parent *controllerv1.ShardedHTTPProxy) bool {
+	if proxy.Namespace != parent.Namespace {
+		return false
+	}
 	for _, owner := range proxy.OwnerReferences {
 		if owner.Kind == "ShardedHTTPProxy" && owner.Name == parent.Name && owner.UID == parent.UID {
 			return true
@@ -75,7 +78,7 @@ func (r *ShardedHTTPProxyReconciler) requestedVhosts(parent *controllerv1.Sharde
 	return keys
 }
 
-func (r *ShardedHTTPProxyReconciler) checkVirtualHostConflicts(children []NewChildObj, proxies map[string]*contourv1.HTTPProxy) (string, error) {
+func (r *ShardedHTTPProxyReconciler) checkVirtualHostConflicts(children []NewChildObj, proxies map[string]map[string]*contourv1.HTTPProxy) (string, error) {
 	parent := r.ShardedHTTPProxy
 	parentKey := client.ObjectKeyFromObject(parent)
 	desired := make(map[vhostKey]struct{})
@@ -91,23 +94,25 @@ func (r *ShardedHTTPProxyReconciler) checkVirtualHostConflicts(children []NewChi
 	}
 
 	occupied := make(map[vhostKey][]*contourv1.HTTPProxy)
-	for _, proxy := range proxies {
-		if host := proxy.Spec.VirtualHost; host != nil {
-			key := newVhostKey(proxy.Spec.IngressClassName, proxy.Annotations, host.Fqdn)
-			occupied[key] = append(occupied[key], proxy)
+	for _, namespaceProxies := range proxies {
+		for _, proxy := range namespaceProxies {
+			if host := proxy.Spec.VirtualHost; host != nil {
+				key := newVhostKey(proxy.Spec.IngressClassName, proxy.Annotations, host.Fqdn)
+				occupied[key] = append(occupied[key], proxy)
+			}
 		}
 	}
 	var parents controllerv1.ShardedHTTPProxyList
-	if err := r.List(r.ctx, &parents, client.InNamespace(parent.Namespace)); err != nil {
+	if err := r.List(r.ctx, &parents); err != nil {
 		return "", fmt.Errorf("cannot list ShardedHTTPProxies: %w", err)
 	}
 	candidates := []vhostCandidate{{parent: parent, keys: desired}}
 	for i := range parents.Items {
 		other := &parents.Items[i]
-		if other.Name == parent.Name || !other.DeletionTimestamp.IsZero() {
+		if client.ObjectKeyFromObject(other) == parentKey || !other.DeletionTimestamp.IsZero() {
 			continue
 		}
-		if keys := r.requestedVhosts(other, proxies); len(keys) != 0 {
+		if keys := r.requestedVhosts(other, proxies[other.Namespace]); len(keys) != 0 {
 			candidates = append(candidates, vhostCandidate{parent: other, keys: keys})
 		}
 	}
@@ -138,7 +143,7 @@ func (r *ShardedHTTPProxyReconciler) checkVirtualHostConflicts(children []NewChi
 		if !a.CreationTimestamp.Equal(&b.CreationTimestamp) {
 			return a.CreationTimestamp.Before(&b.CreationTimestamp)
 		}
-		return a.Name < b.Name
+		return client.ObjectKeyFromObject(a).String() < client.ObjectKeyFromObject(b).String()
 	})
 	for _, candidate := range candidates {
 		conflict := candidate.conflict(occupied, claims)
@@ -162,14 +167,15 @@ func (c vhostCandidate) conflict(occupied map[vhostKey][]*contourv1.HTTPProxy, c
 	for host := range c.keys {
 		var blocker string
 		for _, proxy := range occupied[host] {
-			if !httpProxyBelongsTo(proxy, c.parent) && (blocker == "" || proxy.Name < blocker) {
-				blocker = proxy.Name
+			name := client.ObjectKeyFromObject(proxy).String()
+			if !httpProxyBelongsTo(proxy, c.parent) && (blocker == "" || name < blocker) {
+				blocker = name
 			}
 		}
 		if blocker != "" {
 			blocker = "HTTPProxy " + blocker
 		} else if owner := claims[host]; owner != nil && owner != c.parent {
-			blocker = "ShardedHTTPProxy " + owner.Name
+			blocker = "ShardedHTTPProxy " + client.ObjectKeyFromObject(owner).String()
 		} else {
 			continue
 		}

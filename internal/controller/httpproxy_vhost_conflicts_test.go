@@ -81,9 +81,9 @@ func TestDuplicateVhostParentPriority(t *testing.T) {
 			if winnerFirst {
 				reconcileVhost(t, r, winner)
 			}
-			expectVhostConflict(t, r, loser, "ShardedHTTPProxy winner")
+			expectVhostConflict(t, r, loser, "ShardedHTTPProxy default/winner")
 			version := loser.ResourceVersion
-			expectVhostConflict(t, r, loser, "ShardedHTTPProxy winner")
+			expectVhostConflict(t, r, loser, "ShardedHTTPProxy default/winner")
 			g.Expect(loser.ResourceVersion).To(Equal(version))
 			if !winnerFirst {
 				reconcileVhost(t, r, winner)
@@ -129,13 +129,13 @@ func TestDuplicateVhostReservationWithDelayedParentList(t *testing.T) {
 	reconcileVhost(t, r, newer)
 	g.Expect(liveFqdns(t, r.Client)).To(BeEmpty(), "only the root proxy exists")
 	hideOlder = false
-	expectVhostConflict(t, r, older, "ShardedHTTPProxy newer")
+	expectVhostConflict(t, r, older, "ShardedHTTPProxy default/newer")
 	reconcileVhost(t, r, newer)
 	g.Expect(liveFqdns(t, r.Client)).To(Equal(map[string][]string{"shared.example.com": {"newer-0"}}))
 	hideVhost = true
-	expectVhostConflict(t, r, older, "ShardedHTTPProxy newer")
+	expectVhostConflict(t, r, older, "ShardedHTTPProxy default/newer")
 	hideVhost = false
-	expectVhostConflict(t, r, older, "HTTPProxy newer-0")
+	expectVhostConflict(t, r, older, "HTTPProxy default/newer-0")
 }
 
 func TestDuplicateVhostParentPriorityUsesMigrationClass(t *testing.T) {
@@ -147,7 +147,7 @@ func TestDuplicateVhostParentPriorityUsesMigrationClass(t *testing.T) {
 	contender.Spec.Template.Spec.IngressClassName = testOldShardClass
 	r := newVhostReconciler(t, contender, older)
 	// Equal creation timestamps give a priority by name.
-	expectVhostConflict(t, r, contender, "ShardedHTTPProxy a")
+	expectVhostConflict(t, r, contender, "ShardedHTTPProxy default/a")
 }
 
 func TestDuplicateVhostWaitsForActualRelease(t *testing.T) {
@@ -163,7 +163,7 @@ func TestDuplicateVhostWaitsForActualRelease(t *testing.T) {
 		AutoDeleteAfterAnnotation:         time.Now().Add(time.Minute).Format(time.RFC3339),
 	}
 	r := newVhostReconciler(t, waiting, owner, child)
-	expectVhostConflict(t, r, waiting, "HTTPProxy owner-0-tmp-0")
+	expectVhostConflict(t, r, waiting, "HTTPProxy default/owner-0-tmp-0")
 
 	g.Expect(r.Get(r.ctx, client.ObjectKeyFromObject(child), child)).To(Succeed())
 	child.Spec.VirtualHost.Fqdn = "released.example.com"
@@ -194,26 +194,42 @@ func TestDuplicateVhostUnmanagedProxyDeletion(t *testing.T) {
 	parent := vhostParent("app", "shared.example.com")
 	proxy := vhostChild("unmanaged", "shared.example.com", testNewShardClass)
 	proxy.OwnerReferences = nil
+	proxy.Namespace = "other"
 	r := newVhostReconciler(t, parent, proxy)
-	expectVhostConflict(t, r, parent, "HTTPProxy unmanaged")
+	expectVhostConflict(t, r, parent, "HTTPProxy other/unmanaged")
 	g.Expect(r.Delete(r.ctx, proxy)).To(Succeed())
 	reconcileVhost(t, r, parent)
 	reconcileVhost(t, r, parent)
 	g.Expect(liveFqdns(t, r.Client)["shared.example.com"]).To(ConsistOf("app-0"))
 }
 
-func TestDuplicateVhostScopesToNamespaceAndEffectiveClass(t *testing.T) {
+func TestDuplicateVhostScopesToEffectiveClass(t *testing.T) {
 	g := NewWithT(t)
 	parent := vhostParent("app", "shared.example.com")
 	otherClass := vhostChild("unmanaged", "shared.example.com", testOldShardClass)
 	otherClass.OwnerReferences = nil
-	otherNamespace := vhostChild("elsewhere", "shared.example.com", testNewShardClass)
-	otherNamespace.Namespace = "other"
-	r := newVhostReconciler(t, parent, otherClass, otherNamespace)
+	r := newVhostReconciler(t, parent, otherClass)
 	reconcileVhost(t, r, parent)
 	reconcileVhost(t, r, parent)
 	g.Expect(liveFqdns(t, r.Client)["shared.example.com"]).To(ConsistOf("unmanaged", "app-0"))
 	g.Expect(reconcileVhost(t, r, parent).RequeueAfter).To(BeZero())
+}
+
+func TestDuplicateVhostSameNameAcrossNamespaces(t *testing.T) {
+	g := NewWithT(t)
+	winner := vhostParent("app", "shared.example.com")
+	loser := vhostParent("app", "shared.example.com")
+	loser.Namespace = "other"
+	loser.UID = "other-app"
+	r := newVhostReconciler(t, winner, loser)
+	expectVhostConflict(t, r, loser, "ShardedHTTPProxy default/app")
+	reconcileVhost(t, r, winner)
+	reconcileVhost(t, r, winner)
+	sameName := vhostChild("app-0", "different.example.com", testNewShardClass)
+	sameName.Namespace = "third"
+	sameName.OwnerReferences = nil
+	g.Expect(r.Create(r.ctx, sameName)).To(Succeed())
+	expectVhostConflict(t, r, loser, "HTTPProxy default/app-0")
 }
 
 func TestDuplicateVhostCacheReadErrorBlocksWrites(t *testing.T) {

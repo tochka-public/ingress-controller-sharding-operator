@@ -117,7 +117,7 @@ func (r *ShardedHTTPProxyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	httpProxies := r.newHTTPProxiesFromShardedHTTPProxy(proxies)
+	httpProxies := r.newHTTPProxiesFromShardedHTTPProxy(proxies[r.req.Namespace])
 	conflict, err := r.checkVirtualHostConflicts(httpProxies, proxies)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -254,14 +254,18 @@ func allocatorFor(allocators map[string]*vhostIndexAllocator, prefix string) *vh
 	return a
 }
 
-func (r *ShardedHTTPProxyReconciler) listHTTPProxies() (map[string]*contourv1.HTTPProxy, error) {
+func (r *ShardedHTTPProxyReconciler) listHTTPProxies() (map[string]map[string]*contourv1.HTTPProxy, error) {
 	var list contourv1.HTTPProxyList
-	if err := r.List(r.ctx, &list, client.InNamespace(r.req.Namespace)); err != nil {
+	if err := r.List(r.ctx, &list); err != nil {
 		return nil, fmt.Errorf("cannot list HTTPProxies: %w", err)
 	}
-	proxies := make(map[string]*contourv1.HTTPProxy, len(list.Items))
+	proxies := make(map[string]map[string]*contourv1.HTTPProxy)
 	for i := range list.Items {
-		proxies[list.Items[i].Name] = &list.Items[i]
+		proxy := &list.Items[i]
+		if proxies[proxy.Namespace] == nil {
+			proxies[proxy.Namespace] = make(map[string]*contourv1.HTTPProxy)
+		}
+		proxies[proxy.Namespace][proxy.Name] = proxy
 	}
 	return proxies, nil
 }
@@ -271,7 +275,7 @@ func (r *ShardedHTTPProxyReconciler) NewHTTPProxiesFromShardedHTTPProxy() ([]New
 	if err != nil {
 		return nil, err
 	}
-	return r.newHTTPProxiesFromShardedHTTPProxy(proxies), nil
+	return r.newHTTPProxiesFromShardedHTTPProxy(proxies[r.req.Namespace]), nil
 }
 
 func (r *ShardedHTTPProxyReconciler) newHTTPProxiesFromShardedHTTPProxy(proxies map[string]*contourv1.HTTPProxy) []NewChildObj {
