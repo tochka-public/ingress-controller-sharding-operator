@@ -23,7 +23,7 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: |
-            dotfetcher/ingress-controller-sharding-operator
+            agentdanabol/ingress-controller-sharding-operator
           tags: |
             type=raw,value=dev-{{sha}}
           labels: |
