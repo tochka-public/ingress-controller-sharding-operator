@@ -19,6 +19,10 @@ spec:
       jsonPath: .spec.template.spec.ingressClassName
       name: Class
       type: string
+    - description: Current phase of the ShardedHTTPProxy
+      jsonPath: .status.phase
+      name: Status
+      type: string
     name: v1
     schema:
       openAPIV3Schema:

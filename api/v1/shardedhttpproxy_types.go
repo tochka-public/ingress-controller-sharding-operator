@@ -41,6 +41,7 @@ type ShardedHTTPProxyStatus struct {
 //+kubebuilder:object:root=true
 //+kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="Class",type="string",JSONPath=".spec.template.spec.ingressClassName",description="Class of the Ingress resource"
+// +kubebuilder:printcolumn:name="Status",type="string",JSONPath=".status.phase",description="Current phase of the ShardedHTTPProxy"
 
 // ShardedHTTPProxy is the Schema for the shardedhttpproxies API
 type ShardedHTTPProxy struct {
