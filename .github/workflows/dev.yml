@@ -15,6 +15,15 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      - name: Validate Docker Hub image
+        env:
+          DOCKERHUB_IMAGE: ${{ secrets.DOCKERHUB_IMAGE }}
+        run: |
+          if [ -z "$DOCKERHUB_IMAGE" ]; then
+            echo "::error::Set the DOCKERHUB_IMAGE secret to owner/repository"
+            exit 1
+          fi
+
       - name: Checkout
         uses: actions/checkout@v4
 
@@ -22,8 +31,7 @@ jobs:
         id: docker_meta
         uses: docker/metadata-action@v5
         with:
-          images: |
-            agentdanabol/ingress-controller-sharding-operator
+          images: ${{ secrets.DOCKERHUB_IMAGE }}
           tags: |
             type=raw,value=dev-{{sha}}
           labels: |
