@@ -19,6 +19,10 @@ spec:
       jsonPath: .spec.template.spec.ingressClassName
       name: Class
       type: string
+    - description: Current phase of the ShardedHTTPProxy
+      jsonPath: .status.phase
+      name: Status
+      type: string
     name: v1
     schema:
       openAPIV3Schema:
@@ -2671,7 +2675,10 @@ spec:
                 type: object
             type: object
           status:
-            description: ShardedHTTPProxyStatus defines the observed state of ShardedHTTPProxy
+            default:
+              createdObjects: {}
+            description: ShardedHTTPProxyStatus records created children and any blocking
+              conflict.
             properties:
               createdObjects:
                 additionalProperties:
@@ -2685,6 +2692,13 @@ spec:
                   INSERT ADDITIONAL STATUS FIELD - define observed state of cluster
                   Important: Run "make" to regenerate code after modifying this file
                 type: object
+              message:
+                type: string
+              phase:
+                default: NotReconciled
+                type: string
+              reason:
+                type: string
             required:
             - createdObjects
             type: object

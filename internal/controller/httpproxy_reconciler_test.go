@@ -45,11 +45,11 @@ func newMigratingShardedHTTPProxy() *controllerv1.ShardedHTTPProxy {
 				},
 			},
 		},
-		Status: controllerv1.ShardedStatus{
+		Status: controllerv1.ShardedHTTPProxyStatus{ShardedStatus: controllerv1.ShardedStatus{
 			CreatedObjects: map[string][]map[string]string{
 				testOldShardClass: {{"kind": "HTTPProxy", "name": "app-0"}},
 			},
-		},
+		}},
 	}
 }
 
@@ -277,7 +277,7 @@ func newRegularModeShardedHTTPProxy(hosts string, status map[string][]map[string
 				},
 			},
 		},
-		Status: controllerv1.ShardedStatus{CreatedObjects: status},
+		Status: controllerv1.ShardedHTTPProxyStatus{ShardedStatus: controllerv1.ShardedStatus{CreatedObjects: status}},
 	}
 	if hosts != "" {
 		sharded.Annotations = map[string]string{testVHAnnotation: hosts}
