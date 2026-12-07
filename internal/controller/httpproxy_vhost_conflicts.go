@@ -89,7 +89,7 @@ func (r *ShardedHTTPProxyReconciler) checkVirtualHostConflicts(children []NewChi
 		}
 	}
 	if len(desired) == 0 {
-		delete(r.vhostReservations, parentKey)
+		delete(r.cachedVhostReservations, parentKey)
 		return "", nil
 	}
 
@@ -120,7 +120,7 @@ func (r *ShardedHTTPProxyReconciler) checkVirtualHostConflicts(children []NewChi
 	claims := make(map[vhostKey]*controllerv1.ShardedHTTPProxy)
 	for _, candidate := range candidates {
 		key := client.ObjectKeyFromObject(candidate.parent)
-		reserved, ok := r.vhostReservations[key]
+		reserved, ok := r.cachedVhostReservations[key]
 		if !ok || reserved.uid != candidate.parent.UID {
 			continue
 		}
@@ -134,7 +134,7 @@ func (r *ShardedHTTPProxyReconciler) checkVirtualHostConflicts(children []NewChi
 			claims[host] = candidate.parent
 		}
 		if len(reserved.keys) == 0 {
-			delete(r.vhostReservations, key)
+			delete(r.cachedVhostReservations, key)
 		}
 	}
 
@@ -197,13 +197,13 @@ func (r *ShardedHTTPProxyReconciler) reserveVhosts(key client.ObjectKey, candida
 		}
 	}
 	if len(pending) == 0 {
-		delete(r.vhostReservations, key)
+		delete(r.cachedVhostReservations, key)
 		return
 	}
-	if r.vhostReservations == nil {
-		r.vhostReservations = make(map[client.ObjectKey]vhostReservation)
+	if r.cachedVhostReservations == nil {
+		r.cachedVhostReservations = make(map[client.ObjectKey]vhostReservation)
 	}
-	r.vhostReservations[key] = vhostReservation{uid: candidate.parent.UID, keys: pending}
+	r.cachedVhostReservations[key] = vhostReservation{uid: candidate.parent.UID, keys: pending}
 }
 
 func (r *ShardedHTTPProxyReconciler) updateHTTPProxyPhase(phase, reason, message string) error {

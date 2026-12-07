@@ -24,8 +24,11 @@ import (
 type ShardedHTTPProxyReconciler struct {
 	ShardedReconciler
 	*controllerv1.ShardedHTTPProxy
-	ChildObject       contourv1.HTTPProxy
-	vhostReservations map[client.ObjectKey]vhostReservation
+	ChildObject contourv1.HTTPProxy
+
+	// cachedVhostReservations keeps approved virtual host claims across reconciles
+	// until the informer cache observes the corresponding HTTPProxies.
+	cachedVhostReservations map[client.ObjectKey]vhostReservation
 }
 
 func (r *ShardedHTTPProxyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -79,7 +82,7 @@ func (r *ShardedHTTPProxyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	err := r.Get(ctx, req.NamespacedName, r.ShardedHTTPProxy)
 	if err != nil {
 		if errors.IsNotFound(err) {
-			delete(r.vhostReservations, req.NamespacedName)
+			delete(r.cachedVhostReservations, req.NamespacedName)
 			r.handleNotFound(r.objKey, logger)
 			return ctrl.Result{}, nil
 		}
@@ -97,7 +100,7 @@ func (r *ShardedHTTPProxyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	}
 
 	if !r.ShardedHTTPProxy.GetObjectMeta().GetDeletionTimestamp().IsZero() {
-		delete(r.vhostReservations, req.NamespacedName)
+		delete(r.cachedVhostReservations, req.NamespacedName)
 		return r.handleFinalizer(*r.FinalizerKey)
 	}
 
