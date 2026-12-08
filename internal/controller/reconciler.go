@@ -642,8 +642,16 @@ func (r *ShardedReconciler) GetKind() string {
 }
 
 func (r *ShardedReconciler) applyObjectsToCluster(objList []NewChildObj) (ctrl.Result, error) {
+	result, _, _ := r.applyChildObjects(objList)
+	return result, nil
+}
+
+// applyChildObjects reports whether the pass reached every expected child.
+// Creating a child ends the pass before the cleanup and status checks.
+func (r *ShardedReconciler) applyChildObjects(objList []NewChildObj) (ctrl.Result, bool, error) {
 	logger := log.FromContext(r.ctx)
 	statusList := make(map[string][]map[string]string)
+	var applyErr error
 
 	if !r.keyManaged(r.objKey) {
 		r.addKey(r.objKey, r.ManagedList)
@@ -667,6 +675,7 @@ func (r *ShardedReconciler) applyObjectsToCluster(objList []NewChildObj) (ctrl.R
 		found := r.ChildObject
 		if err := ctrl.SetControllerReference(r.ShardedObject, current.Obj, r.Scheme); err != nil {
 			logger.Error(err, "unable to set controller reference", "objectKind", current, "objectName", current.Obj.GetName())
+			applyErr = err
 		}
 		err := r.Get(r.ctx, types.NamespacedName{Name: current.Obj.GetName(), Namespace: current.Obj.GetNamespace()}, found)
 		if err != nil {
@@ -674,15 +683,18 @@ func (r *ShardedReconciler) applyObjectsToCluster(objList []NewChildObj) (ctrl.R
 				result, err := r.createObject(current.Obj, current.ShardName)
 				if err != nil {
 					logger.Error(err, "unable to create", "objectKind", k8s.KindOf(found), "objectName", current.Obj.GetName())
+					applyErr = err
 				}
-				return result, nil
+				return result, false, applyErr
 			} else {
 				logger.Error(err, "unable to get", "objectKind", k8s.KindOf(found), "objectName", current.Obj.GetName())
+				applyErr = err
 			}
 		} else {
 			_, err := r.updateObject(found, current.Obj, current.ShardName)
 			if err != nil {
 				logger.Error(err, "unable to update", "objectKind", k8s.KindOf(found), "objectName", current.Obj.GetName())
+				applyErr = err
 			}
 			// No update needed, skip
 		}
@@ -703,9 +715,10 @@ func (r *ShardedReconciler) applyObjectsToCluster(objList []NewChildObj) (ctrl.R
 	result, err := r.deleteUnlistedObjects(statusList)
 	if err != nil {
 		logger.Error(err, "unable to delete unlisted objects")
+		applyErr = err
 	}
 
-	return result, nil
+	return result, applyErr == nil, applyErr
 }
 
 func (r *ShardedReconciler) CheckClusterShards() error {
@@ -816,21 +829,24 @@ func (r *ShardedReconciler) maxApplyBacklog() time.Duration {
 }
 
 func (r *ShardedReconciler) CheckReshardingConflict(newShard string, objName string) string {
-	for oldShard, objs := range *r.ShardedObject.GetCreatedObjects() {
+	return checkReshardingConflict(*r.ShardedObject.GetCreatedObjects(), newShard, objName)
+}
+
+func checkReshardingConflict(createdObjects map[string][]map[string]string, newShard, objName string) string {
+	for _, obj := range createdObjects[newShard] {
+		if obj["name"] == objName {
+			return ""
+		}
+	}
+	var conflict string
+	for oldShard, objs := range createdObjects {
 		for _, obj := range objs {
-			if obj["name"] == objName && oldShard == newShard {
-				return ""
+			if obj["name"] == objName && (conflict == "" || oldShard < conflict) {
+				conflict = oldShard
 			}
 		}
 	}
-	for oldShard, objs := range *r.ShardedObject.GetCreatedObjects() {
-		for _, obj := range objs {
-			if obj["name"] == objName && oldShard != newShard {
-				return oldShard
-			}
-		}
-	}
-	return ""
+	return conflict
 }
 
 func parseDeleteAfterAnnotation(obj *unstructured.Unstructured) (deleteAfter time.Time, exists bool, err error) {
