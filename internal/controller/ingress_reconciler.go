@@ -9,6 +9,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -65,9 +66,6 @@ func (r *ShardedIngressReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 
 	if !r.Initialized {
 		r.initializeCache()
-		if err := r.CheckClusterShards(); err != nil {
-			return ctrl.Result{}, err
-		}
 		r.Initialized = true
 	}
 
@@ -99,8 +97,15 @@ func (r *ShardedIngressReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		r.UseAllShards = true
 	}
 
-	if err := r.setShardInfo(logger); err != nil {
+	available, err := r.availableShards(ctx)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := r.setShardInfo(logger, available); err != nil {
 		return ctrl.Result{}, nil
+	}
+	if len(r.Shards) == 0 {
+		return ctrl.Result{RequeueAfter: ingressClassRetry}, nil
 	}
 
 	if !r.keyWaited(r.objKey) {
@@ -222,8 +227,16 @@ func updateIngressObj(old, new *networkingv1.Ingress) *networkingv1.Ingress {
 }
 
 func (r *ShardedIngressReconciler) SetupWithManager(mgr ctrl.Manager, parallel int, qps int, burst int) error {
+	parent := &controllerv1.ShardedIngress{}
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), parent, parentIngressClassField, indexParentIngressClass); err != nil {
+		return fmt.Errorf("index ShardedIngress ingress class: %w", err)
+	}
+	handler := ingressClassEventHandler(mgr.GetClient(), r.MaxShards, func() client.ObjectList {
+		return &controllerv1.ShardedIngressList{}
+	})
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&controllerv1.ShardedIngress{}).Owns(&networkingv1.Ingress{}).
+		For(parent).Owns(&networkingv1.Ingress{}).
+		Watches(&networkingv1.IngressClass{}, handler, ingressClassEvents).
 		WithOptions(controller.Options{
 			MaxConcurrentReconciles: parallel,
 			RateLimiter: workqueue.NewTypedMaxOfRateLimiter(

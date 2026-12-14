@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"reflect"
-	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -36,6 +35,7 @@ import (
 //+kubebuilder:rbac:groups=networking.k8s.tochka.com,resources=shardedhttpproxies,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=networking.k8s.tochka.com,resources=shardedhttpproxies/status,verbs=get;update;patch
 //+kubebuilder:rbac:groups=networking.k8s.tochka.com,resources=shardedhttpproxies/finalizers,verbs=update
+//+kubebuilder:rbac:groups=networking.k8s.io,resources=ingressclasses,verbs=get;list;watch
 //+kubebuilder:rbac:groups=networking.k8s.io,resources=ingresses,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=projectcontour.io,resources=httpproxies,verbs=get;list;watch;create;update;patch;delete
 
@@ -530,13 +530,21 @@ func IsObjectEqual(old, new client.Object, domainSubstring, mutatingWebhookAnnot
 	return false, fmt.Errorf("do not know how to compare %T and %T", old, new)
 }
 
-func getShardInfo(name, className string, shardSettings map[string]int, useAllShards bool) ([]Shards, bool, error) {
-	maxShards, ok := shardSettings[className]
+func (r *ShardedReconciler) getShardInfo(name, className string, available map[string]int, useAllShards bool) ([]Shards, bool, error) {
+	maxShards, ok := r.MaxShards[className]
 	if !ok {
 		return []Shards{{ShardNumber: 0, ShardName: className}}, true, fmt.Errorf("shard type %s not found in config", className)
 	}
+	if className == "" || maxShards < 0 {
+		return nil, false, fmt.Errorf("invalid shard configuration for class %q: %d", className, maxShards)
+	}
 	if maxShards == 0 {
 		return []Shards{{ShardNumber: 0, ShardName: className}}, true, nil
+	}
+
+	maxShards = available[className]
+	if maxShards == 0 {
+		return nil, false, nil
 	}
 
 	var shards []Shards
@@ -629,10 +637,6 @@ func (r *ShardedReconciler) GetIngressClassName() string {
 	return r.ShardedObject.GetIngressClassName()
 }
 
-func (r *ShardedReconciler) GetShardInfo() ([]Shards, bool, error) {
-	return getShardInfo(r.ShardedObject.GetNamespace(), r.ShardedObject.GetIngressClassName(), r.MaxShards, r.UseAllShards)
-}
-
 func (r *ShardedReconciler) GetChildKind() string {
 	return r.ChildObject.GetObjectKind().GroupVersionKind().Kind
 }
@@ -721,51 +725,6 @@ func (r *ShardedReconciler) applyChildObjects(objList []NewChildObj) (ctrl.Resul
 	return result, applyErr == nil, applyErr
 }
 
-func (r *ShardedReconciler) CheckClusterShards() error {
-	logger := log.Log.WithName(r.ctrlName)
-	shardCounts := make(map[string]int)
-
-	ingressClassList := &networkingv1.IngressClassList{}
-	if err := r.Client.List(r.ctx, ingressClassList); err != nil {
-		return err
-	}
-
-	shardSuffixRegex := regexp.MustCompile(`-(\d+)$`)
-
-	for _, ingressClass := range ingressClassList.Items {
-		if shardSuffixRegex.MatchString(ingressClass.Name) {
-			baseName := shardSuffixRegex.ReplaceAllString(ingressClass.Name, "")
-			shardCounts[baseName]++
-		}
-		r.initApplyPlan(ingressClass.Name)
-	}
-
-	for className, configShard := range r.MaxShards {
-		if count, exists := shardCounts[className]; exists {
-			if count < configShard {
-				logger.Info("Reducing shard count to match Cluster value", "IngressClass", className, "ConfiguredShards", configShard, "CurrentShards", count)
-				r.MaxShards[className] = count
-			}
-			// A class configured with 0 shards is applied to under its bare
-			// name, so seed that too: the loop below covers class-0..class-N
-			// only, and for configShard == 0 it runs zero times, leaving the
-			// name the reconciler actually uses without a plan.
-			if configShard == 0 {
-				r.initApplyPlan(className)
-			}
-			for i := 0; i < configShard; i++ {
-				shardName := fmt.Sprintf("%s-%d", className, i)
-				r.initApplyPlan(shardName)
-			}
-		} else {
-			logger.Info("ClassName from r.MaxShards not found in Cluster, setting to 0", "IngressClass", className)
-			r.MaxShards[className] = 0
-			r.initApplyPlan(className)
-		}
-	}
-	return nil
-}
-
 func (r *ShardedReconciler) initApplyPlan(shardName string) {
 	if r.NextApplyTime == nil {
 		r.NextApplyTime = make(map[string]*applyPlan)
@@ -779,10 +738,8 @@ func (r *ShardedReconciler) initApplyPlan(shardName string) {
 }
 
 // applyPlanFor returns the apply plan of shardName, creating it on demand.
-// CheckClusterShards only seeds plans for the shards known at operator startup,
-// while a shard name reaching the rate limiter may also come from an ingress
-// class created later, or from the status of an object that has been migrated
-// away from that class. Indexing NextApplyTime directly panics in those cases.
+// A stale shard name can still reach the rate limiter through parent status
+// after the reconciler has stopped assigning children to that class.
 //
 // A plan created here starts cold. initApplyPlan stamps lastCreating with the
 // current time, which reads as "this shard was just applied to" and costs the
@@ -1288,15 +1245,16 @@ func (r *ShardedReconciler) applyRateLimit(objKey string, logger logr.Logger) (c
 	return ctrl.Result{Requeue: true}, nil
 }
 
-func (r *ShardedReconciler) setShardInfo(logger logr.Logger) error {
+func (r *ShardedReconciler) setShardInfo(logger logr.Logger, available map[string]int) error {
 	var err error
-	r.Shards, r.Regular, err = r.GetShardInfo()
+	r.Shards, r.Regular, err = r.getShardInfo(r.ShardedObject.GetNamespace(), r.ShardedObject.GetIngressClassName(), available, r.UseAllShards)
 	if err != nil {
 		logger.Error(err, "Unable to use shard")
 		return err
 	}
-	// ingress classes may be created after CheckClusterShards has run at
-	// startup, so make sure each shard we apply to has an apply plan
+	if len(r.Shards) == 0 {
+		logger.Info("Waiting for IngressClass", "ingressClass", r.ShardedObject.GetIngressClassName()+"-0")
+	}
 	for _, shard := range r.Shards {
 		if _, exists := r.NextApplyTime[shard.ShardName]; !exists {
 			r.initApplyPlan(shard.ShardName)

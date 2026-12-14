@@ -8,6 +8,7 @@ import (
 	. "github.com/onsi/gomega"
 
 	contourv1 "github.com/projectcontour/contour/apis/projectcontour/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -61,6 +62,9 @@ func newTestShardedHTTPProxyReconciler(t *testing.T, sharded *controllerv1.Shard
 		t.Fatal(err)
 	}
 	if err := contourv1.AddToScheme(testScheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := networkingv1.AddToScheme(testScheme); err != nil {
 		t.Fatal(err)
 	}
 
