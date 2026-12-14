@@ -12,8 +12,11 @@ In this case, the ingress class is divided into subclasses (shards). The control
 Example:
 test class is divided into test-0, test-1, test-2
 
-After updating the configuration, you need to restart the controller
-The controller does not allow you to install more shards than there are in the cluster
+Restart the controller after changing the configured shard limits. The controller
+automatically reconciles affected parents when numbered IngressClasses appear or
+disappear. It uses consecutive classes starting at `class-0`, up to the configured
+limit. With a positive limit, reconciliation waits for `class-0` and keeps existing
+children while it is missing. A limit of zero selects the class without a suffix.
 
 The update cycle is a terminationPeriod * 3 to create a new object, update the old one and register a new object from dns systems (in our case, consul).
 A separate deletionTerminationPeriod is used specifically when a sharded object is deleted, allowing for a different finalizer termination period than the default used during resharding.

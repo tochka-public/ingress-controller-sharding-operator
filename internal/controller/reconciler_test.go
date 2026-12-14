@@ -8,7 +8,7 @@ import (
 )
 
 // applyRateLimit used to index NextApplyTime directly. The map is only seeded
-// by CheckClusterShards, which runs once at operator startup, so the lookup
+// for known classes, so the lookup
 // returned a nil *applyPlan for any shard it had not seen and dereferencing it
 // panicked the reconcile worker. Here the object is being migrated to an
 // ingress class the operator did not know about at startup, so the shard it is
@@ -57,7 +57,7 @@ func TestSetShardInfoSeedsApplyPlans(t *testing.T) {
 	r := newTestShardedHTTPProxyReconciler(t, newMigratingShardedHTTPProxy())
 	r.MaxShards = map[string]int{"new-class": 1}
 
-	g.Expect(r.setShardInfo(logr.Discard())).To(Succeed())
+	g.Expect(r.setShardInfo(logr.Discard(), map[string]int{"new-class": 1})).To(Succeed())
 
 	g.Expect(r.Shards).To(HaveLen(1))
 	g.Expect(r.NextApplyTime).To(HaveKey(r.Shards[0].ShardName))

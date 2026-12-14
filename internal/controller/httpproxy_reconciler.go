@@ -3,7 +3,6 @@ package controller
 import (
 	"context"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"golang.org/x/time/rate"
@@ -16,6 +15,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	contourv1 "github.com/projectcontour/contour/apis/projectcontour/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	controllerv1 "k8s.tochka.com/sharded-ingress-controller/api/v1"
@@ -72,9 +72,6 @@ func (r *ShardedHTTPProxyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 	if !r.Initialized {
 		r.initializeCache()
-		if err := r.CheckClusterShards(); err != nil {
-			return ctrl.Result{}, err
-		}
 		r.Initialized = true
 	}
 
@@ -108,8 +105,15 @@ func (r *ShardedHTTPProxyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		r.UseAllShards = true
 	}
 
-	if err := r.setShardInfo(logger); err != nil {
+	available, err := r.availableShards(ctx)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := r.setShardInfo(logger, available); err != nil {
 		return ctrl.Result{}, nil
+	}
+	if len(r.Shards) == 0 {
+		return ctrl.Result{RequeueAfter: ingressClassRetry}, nil
 	}
 
 	if !r.keyWaited(r.objKey) {
@@ -121,7 +125,7 @@ func (r *ShardedHTTPProxyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, err
 	}
 	httpProxies := r.newHTTPProxiesFromShardedHTTPProxy(proxies[r.req.Namespace])
-	conflict, err := r.checkVirtualHostConflicts(httpProxies, proxies)
+	conflict, err := r.checkVirtualHostConflicts(httpProxies, proxies, available)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -150,22 +154,6 @@ func (r *ShardedHTTPProxyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		}
 	}
 	return result, r.updateHTTPProxyPhase("Valid", "", "")
-}
-
-// splitIndexedName splits "app-0-12" into ("app-0", 12). Only the canonical
-// decimal form the controller itself generates is accepted, so "app-0-tmp" and
-// "app-007" are ignored.
-func splitIndexedName(name string) (prefix string, idx int, ok bool) {
-	i := strings.LastIndex(name, "-")
-	if i <= 0 || i == len(name)-1 {
-		return "", 0, false
-	}
-	suffix := name[i+1:]
-	idx, err := strconv.Atoi(suffix)
-	if err != nil || idx < 0 || strconv.Itoa(idx) != suffix {
-		return "", 0, false
-	}
-	return name[:i], idx, true
 }
 
 // vhostIndexAllocator hands out the numeric suffix of the per-virtual-host
@@ -441,8 +429,16 @@ func updateHTTPProxyObj(old, new *contourv1.HTTPProxy) *contourv1.HTTPProxy {
 }
 
 func (r *ShardedHTTPProxyReconciler) SetupWithManager(mgr ctrl.Manager, parallel int, qps int, burst int) error {
+	parent := &controllerv1.ShardedHTTPProxy{}
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), parent, parentIngressClassField, indexParentIngressClass); err != nil {
+		return fmt.Errorf("index ShardedHTTPProxy ingress class: %w", err)
+	}
+	handler := ingressClassEventHandler(mgr.GetClient(), r.MaxShards, func() client.ObjectList {
+		return &controllerv1.ShardedHTTPProxyList{}
+	})
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&controllerv1.ShardedHTTPProxy{}).Owns(&contourv1.HTTPProxy{}).
+		For(parent).Owns(&contourv1.HTTPProxy{}).
+		Watches(&networkingv1.IngressClass{}, handler, ingressClassEvents).
 		WithOptions(controller.Options{
 			MaxConcurrentReconciles: parallel,
 			RateLimiter: workqueue.NewTypedMaxOfRateLimiter(

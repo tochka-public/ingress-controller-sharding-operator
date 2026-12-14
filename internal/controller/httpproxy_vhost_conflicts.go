@@ -56,13 +56,13 @@ func newVhostKey(class string, annotations map[string]string, fqdn string) vhost
 	return vhostKey{class: class, fqdn: strings.ToLower(fqdn)}
 }
 
-func (r *ShardedHTTPProxyReconciler) requestedVhosts(parent *controllerv1.ShardedHTTPProxy, proxies map[string]*contourv1.HTTPProxy) map[vhostKey]struct{} {
+func (r *ShardedHTTPProxyReconciler) requestedVhosts(parent *controllerv1.ShardedHTTPProxy, proxies map[string]*contourv1.HTTPProxy, available map[string]int) map[vhostKey]struct{} {
 	aliases := parent.Annotations[*r.VirtualHostsHTTPProxyAnnotation]
 	if aliases == "" {
 		return nil
 	}
 	useAllShards := parent.Annotations[*r.AllShardsPlacementAnnotation] == "true"
-	shards, _, err := getShardInfo(parent.Namespace, parent.GetIngressClassName(), r.MaxShards, useAllShards)
+	shards, _, err := r.getShardInfo(parent.Namespace, parent.GetIngressClassName(), available, useAllShards)
 	if err != nil {
 		// The same configuration check prevents this parent from creating children.
 		return nil
@@ -78,7 +78,7 @@ func (r *ShardedHTTPProxyReconciler) requestedVhosts(parent *controllerv1.Sharde
 	return keys
 }
 
-func (r *ShardedHTTPProxyReconciler) checkVirtualHostConflicts(children []NewChildObj, proxies map[string]map[string]*contourv1.HTTPProxy) (string, error) {
+func (r *ShardedHTTPProxyReconciler) checkVirtualHostConflicts(children []NewChildObj, proxies map[string]map[string]*contourv1.HTTPProxy, available map[string]int) (string, error) {
 	parent := r.ShardedHTTPProxy
 	parentKey := client.ObjectKeyFromObject(parent)
 	desired := make(map[vhostKey]struct{})
@@ -112,7 +112,7 @@ func (r *ShardedHTTPProxyReconciler) checkVirtualHostConflicts(children []NewChi
 		if client.ObjectKeyFromObject(other) == parentKey || !other.DeletionTimestamp.IsZero() {
 			continue
 		}
-		if keys := r.requestedVhosts(other, proxies[other.Namespace]); len(keys) != 0 {
+		if keys := r.requestedVhosts(other, proxies[other.Namespace], available); len(keys) != 0 {
 			candidates = append(candidates, vhostCandidate{parent: other, keys: keys})
 		}
 	}

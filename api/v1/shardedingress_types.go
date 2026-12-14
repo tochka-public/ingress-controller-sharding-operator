@@ -62,6 +62,9 @@ func (s *ShardedIngress) GetObject() client.Object {
 }
 
 func (s *ShardedIngress) GetIngressClassName() string {
+	if s.Spec.Template == nil || s.Spec.Template.Spec.IngressClassName == nil {
+		return ""
+	}
 	return *s.Spec.Template.Spec.IngressClassName
 }
 
