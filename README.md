@@ -18,6 +18,13 @@ The controller does not allow you to install more shards than there are in the c
 The update cycle is a terminationPeriod * 3 to create a new object, update the old one and register a new object from dns systems (in our case, consul).
 A separate deletionTerminationPeriod is used specifically when a sharded object is deleted, allowing for a different finalizer termination period than the default used during resharding.
 
+When moving a domain between ShardedHTTPProxies, remove it from the old parent's virtual hosts first.
+Deleting the old HTTPProxy or changing its FQDN or effective ingress class queues other parents requesting that domain across all namespaces.
+This triggers an early conflict retry, but children still wait for their scheduled apply slot.
+Changing the target shards while waiting for a slot or a domain triggers scheduling for the new placement.
+The operator rechecks all requested domains before creating children. `auto-delete-after` alone does not release a domain.
+For `DuplicateVhost`, `rateLimit.updateCooldown.object` remains the fallback retry interval if the event is missed.
+
 Since the nginx config update operation inside the ingress controller can be resource-intensive (a complete re-creation of the configuration is required at the moment), a speed limit has been introduced for updating objects in the cluster
 
 ## Getting Started

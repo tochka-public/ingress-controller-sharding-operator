@@ -42,10 +42,17 @@ func newVhostReconciler(t *testing.T, parent *controllerv1.ShardedHTTPProxy, oth
 
 func reconcileVhost(t *testing.T, r *ShardedHTTPProxyReconciler, parent *controllerv1.ShardedHTTPProxy) ctrl.Result {
 	t.Helper()
-	key := client.ObjectKeyFromObject(parent)
-	r.WaitingList[key.String()] = true
-	result, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key})
-	NewWithT(t).Expect(err).NotTo(HaveOccurred())
+
+	assert := NewWithT(t)
+	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(parent)}
+	result, err := r.Reconcile(context.Background(), request)
+	assert.Expect(err).NotTo(HaveOccurred())
+
+	if result.Requeue && result.RequeueAfter == 0 {
+		result, err = r.Reconcile(context.Background(), request)
+		assert.Expect(err).NotTo(HaveOccurred())
+	}
+
 	return result
 }
 
@@ -245,10 +252,14 @@ func TestDuplicateVhostCacheReadErrorBlocksWrites(t *testing.T) {
 			return c.List(ctx, list, opts...)
 		},
 	})
-	key := client.ObjectKeyFromObject(parent)
-	r.WaitingList[key.String()] = true
-	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key})
+	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(parent)}
+	initial, err := r.Reconcile(context.Background(), request)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(initial.Requeue).To(BeTrue())
+
+	_, err = r.Reconcile(context.Background(), request)
 	g.Expect(err).To(MatchError(cacheErr))
+
 	var proxies contourv1.HTTPProxyList
 	g.Expect(r.List(r.ctx, &proxies)).To(Succeed())
 	g.Expect(proxies.Items).To(BeEmpty())

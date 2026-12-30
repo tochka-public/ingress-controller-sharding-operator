@@ -3,11 +3,15 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/go-logr/logr"
 	"golang.org/x/time/rate"
 	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -21,10 +25,19 @@ import (
 	controllerv1 "k8s.tochka.com/sharded-ingress-controller/api/v1"
 )
 
+type pendingApplySlot struct {
+	uid       types.UID
+	shards    []Shards
+	regular   bool
+	notBefore time.Time
+}
+
 type ShardedHTTPProxyReconciler struct {
 	ShardedReconciler
 	*controllerv1.ShardedHTTPProxy
-	ChildObject contourv1.HTTPProxy
+
+	ChildObject       contourv1.HTTPProxy
+	pendingApplySlots map[client.ObjectKey]pendingApplySlot
 
 	// cachedVhostReservations keeps approved virtual host claims across reconciles
 	// until the informer cache observes the corresponding HTTPProxies.
@@ -82,6 +95,7 @@ func (r *ShardedHTTPProxyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	err := r.Get(ctx, req.NamespacedName, r.ShardedHTTPProxy)
 	if err != nil {
 		if errors.IsNotFound(err) {
+			delete(r.pendingApplySlots, req.NamespacedName)
 			delete(r.cachedVhostReservations, req.NamespacedName)
 			r.handleNotFound(r.objKey, logger)
 			return ctrl.Result{}, nil
@@ -100,7 +114,10 @@ func (r *ShardedHTTPProxyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	}
 
 	if !r.ShardedHTTPProxy.GetObjectMeta().GetDeletionTimestamp().IsZero() {
+		delete(r.pendingApplySlots, req.NamespacedName)
+		delete(r.WaitingList, r.objKey)
 		delete(r.cachedVhostReservations, req.NamespacedName)
+
 		return r.handleFinalizer(*r.FinalizerKey)
 	}
 
@@ -112,8 +129,9 @@ func (r *ShardedHTTPProxyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, nil
 	}
 
-	if !r.keyWaited(r.objKey) {
-		return r.applyRateLimit(r.objKey, logger)
+	wait, err := r.waitForApplySlot(req.NamespacedName, logger)
+	if err != nil || !wait.IsZero() {
+		return wait, err
 	}
 
 	proxies, err := r.listHTTPProxies()
@@ -134,7 +152,13 @@ func (r *ShardedHTTPProxyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	}
 
 	r.updateMetrics()
+
 	result, completed, err := r.applyChildObjects(httpProxies)
+
+	if !r.keyWaited(r.objKey) {
+		delete(r.pendingApplySlots, req.NamespacedName)
+	}
+
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -150,6 +174,35 @@ func (r *ShardedHTTPProxyReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		}
 	}
 	return result, r.updateHTTPProxyPhase("Valid", "", "")
+}
+
+func (r *ShardedHTTPProxyReconciler) waitForApplySlot(key client.ObjectKey, logger logr.Logger) (ctrl.Result, error) {
+	slot, pending := r.pendingApplySlots[key]
+	if pending && r.keyWaited(r.objKey) && slot.uid == r.UID &&
+		slot.regular == r.Regular && slices.Equal(slot.shards, r.Shards) {
+		return ctrl.Result{RequeueAfter: max(0, time.Until(slot.notBefore))}, nil
+	}
+
+	delete(r.pendingApplySlots, key)
+	delete(r.WaitingList, r.objKey)
+
+	result, err := r.applyRateLimit(r.objKey, logger)
+	if err != nil {
+		return result, err
+	}
+
+	if r.pendingApplySlots == nil {
+		r.pendingApplySlots = make(map[client.ObjectKey]pendingApplySlot)
+	}
+
+	r.pendingApplySlots[key] = pendingApplySlot{
+		uid:       r.UID,
+		shards:    slices.Clone(r.Shards),
+		regular:   r.Regular,
+		notBefore: time.Now().Add(result.RequeueAfter),
+	}
+
+	return result, nil
 }
 
 // splitIndexedName splits "app-0-12" into ("app-0", 12). Only the canonical
@@ -441,8 +494,16 @@ func updateHTTPProxyObj(old, new *contourv1.HTTPProxy) *contourv1.HTTPProxy {
 }
 
 func (r *ShardedHTTPProxyReconciler) SetupWithManager(mgr ctrl.Manager, parallel int, qps int, burst int) error {
+	if err := mgr.GetFieldIndexer().IndexField(
+		context.Background(), &controllerv1.ShardedHTTPProxy{}, virtualHostIndex,
+		indexVirtualHosts(*r.VirtualHostsHTTPProxyAnnotation),
+	); err != nil {
+		return fmt.Errorf("index ShardedHTTPProxy virtual hosts: %w", err)
+	}
+
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&controllerv1.ShardedHTTPProxy{}).Owns(&contourv1.HTTPProxy{}).
+		Watches(&contourv1.HTTPProxy{}, vhostReleaseHandler(mgr.GetCache())).
 		WithOptions(controller.Options{
 			MaxConcurrentReconciles: parallel,
 			RateLimiter: workqueue.NewTypedMaxOfRateLimiter(
